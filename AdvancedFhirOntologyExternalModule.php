@@ -33,6 +33,19 @@ require_once __DIR__ . '/FhirRequestPolicy.php';
 
 class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implements \OntologyProvider
 {
+    /**
+     * Where the latest httpGet()/httpPost() was redirected to when it refused to follow
+     * (credentials stripped; '' if the response named nowhere), else null - so validateSettings()
+     * can tell the admin. Reset at the start of every call.
+     */
+    private ?string $lastRefusedRedirect = null;
+
+    /** Whether $lastRefusedRedirect was refused by the file_get_contents fallback, which never follows. */
+    private bool $lastRefusalByFallback = false;
+
+    /** Whether the latest request, following redirects, ended on one curl couldn't follow to the end. */
+    private bool $lastRedirectIncomplete = false;
+
     public function __construct()
     {
         parent::__construct();
@@ -68,6 +81,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
         $clientSecrets = $settings['cc-client-secret'];
         $basicUserIds = $settings['basic-user-id'];
         $basicUserPasswords = $settings['basic-user-password'];
+        $followRedirectFlags = $settings['follow-redirects'] ?? [];
         $valueSetTypes = $settings['valueset-type'];
         $valuesets = $settings['valueset'];
         $priorityCodes = $settings['priority-codes'];
@@ -83,10 +97,10 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 || strpos($id, "'") !== false
                 || strpos($id, '"') !== false
             ) {
-                $errors .= "Ontology ID has illegal characters - " . $id . "\n";
+                $errors .= "Ontology ID has illegal characters - " . $this->forDialog($id) . "\n";
             }
             if (array_key_exists($id, $ontologyIds)){
-                $errors .= "Ontology ID has duplicates - " . $id . "\n";
+                $errors .= "Ontology ID has duplicates - " . $this->forDialog($id) . "\n";
             }
             else {
                 $ontologyIds[$id] = true;
@@ -95,10 +109,10 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             // check name is valid and not duplicated.
             $name = $ontologyNameValues[$key];
             if ($name != strip_tags($name)) {
-                $errors .= "Ontology Id " . $id . " - Ontology Name has illegal characters - " . $name . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology Name has illegal characters - " . $this->forDialog($name) . "\n";
             }
             if (array_key_exists($name, $ontologyNames)){
-                $errors .= "Ontology Id " . $id . " - Ontology name is a duplicate - " . $name . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology name is a duplicate - " . $this->forDialog($name) . "\n";
             }
             else {
                 $ontologyNames[$name] = true;
@@ -107,19 +121,19 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             // check code template is valid and contains ${CODE}
             $codeTemplate = $codeTemplates[$key];
             if ($codeTemplate != strip_tags($codeTemplate)) {
-                $errors .= "Ontology Id " . $id . " - Code template has illegal characters - " . $codeTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Code template has illegal characters - " . $this->forDialog($codeTemplate) . "\n";
             }
             if (strpos($codeTemplate, '${CODE}') === false){
-                $errors .= "Ontology Id " . $id . ' - Code template should contain "${CODE}" : ' . $codeTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . ' - Code template should contain "${CODE}" : ' . $this->forDialog($codeTemplate) . "\n";
             }
 
             // check display template is valid and contains ${CODE} or ${DISPLAY}
             $displayTemplate = $displayTemplates[$key];
             if ($displayTemplate != strip_tags($displayTemplate)) {
-                $errors .= "Ontology Id " . $id . " - Display template has illegal characters - " . $displayTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Display template has illegal characters - " . $this->forDialog($displayTemplate) . "\n";
             }
             if (strpos($displayTemplate, '${CODE}') === false && strpos($displayTemplate, '${DISPLAY}') === false){
-                $errors .= "Ontology Id " . $id . ' - Display template should contain either "${CODE}" or "${DISPLAY}" : ' . $displayTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . ' - Display template should contain either "${CODE}" or "${DISPLAY}" : ' . $this->forDialog($displayTemplate) . "\n";
             }
 
             // test return no result settings
@@ -129,25 +143,25 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 $label = trim($rnrLabels[$key]);
                 $code = trim($rnrCodes[$key]);
                 if ($label === '') {
-                    $errors .= "Ontology Id " . $id . " - No Result Label is required\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Result Label is required\n";
                 } else if ($label != strip_tags($label)) {
-                    $errors .= "Ontology Id " . $id . " - No Results Label has illegal characters - " . $label . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Results Label has illegal characters - " . $this->forDialog($label) . "\n";
                 }
 
                 if ($code === '') {
-                    $errors .= "Ontology Id " . $id . " - No Result Code is required\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Result Code is required\n";
                 } else if ($code != strip_tags($code)
                     || strpos($code, "'") !== false
                     || strpos($code, '"') !== false
                 ) {
-                    $errors .= "Ontology Id " . $id . " - No Results Code has illegal characters - " . $code . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Results Code has illegal characters - " . $this->forDialog($code) . "\n";
                 }
             }
 
             // test fhir urls settings
             $fhirUrl = $fhirUrls[$key];
             if (!$fhirUrl){
-                $errors .= "Ontology Id " . $id . " - FHIR API URL is required.\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - FHIR API URL is required.\n";
             }
             else {
                 $strlen = strlen($fhirUrl);
@@ -162,9 +176,11 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     $authPassword = $basicUserPasswords[$key];
                     $headers[] = 'Authorization: Basic ' . base64_encode($authUser . ':' . $authPassword);
                 }
-                $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl);
+                // (checked with this ontology's "Follow HTTP redirects" value being saved, not the stored one)
+                $followRedirects = FhirRequestPolicy::isTicked($followRedirectFlags[$key] ?? null);
+                $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl, $followRedirects);
                 if ($metadata === FALSE) {
-                    $errors .= "Ontology Id " . $ontologyIdValues[$key] . " - Failed to get metadata for fhir server at '" . $fhirUrl . "'\n";
+                    $errors .= "Ontology Id " . $this->forDialog($ontologyIdValues[$key]) . " - Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->refusedRedirectAdvice('/metadata') . "\n";
                 }
 
                 if ($authType === 'cc') {
@@ -179,23 +195,25 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     $headers = ['User-Agent: Redcap', 'Authorization: Basic ' . base64_encode($clientId . ':' . $clientSecret)];
 
                     try {
-                        $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint);
+                        $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint, $followRedirects);
                         if ($response === false) {
-                            $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - request failed or was refused\n";
+                            $redirectAdvice = $this->refusedRedirectAdvice();
+                            $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - "
+                                . ($redirectAdvice !== '' ? ltrim($redirectAdvice, ' -') : 'request failed or was refused') . "\n";
                         } else {
                             // a false or unparseable response decodes to null, and array_key_exists(null)
                             // is a fatal TypeError on PHP 8
                             $responseJson = is_string($response) ? json_decode($response, true) : null;
                             if (!is_array($responseJson)) {
-                                $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - no parseable response\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no parseable response\n";
                             } else if (!array_key_exists('access_token', $responseJson)) {
-                                $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                             } else if (FhirRequestPolicy::bearerToken($responseJson['access_token']) === null) {
-                                $errors .= "Ontology Id " . $id . " - The Authentication Token from '" . $authEndpoint . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - The Authentication Token from '" . $this->forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
                             }
                         }
                     } catch (\Exception $e) {
-                        $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' got exception $e\n";
+                        $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' got exception: " . $this->forDialog($e->getMessage()) . "\n";
                     }
                 }
             }
@@ -206,26 +224,61 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             if ($valueSetType === 'url'){
                 // valueset should not be blank.
                 if (!$valueSetValue){
-                    $errors .= "Ontology Id " . $id . " - Valueset is required.";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Valueset is required.";
                 }
             } else if ($valueSetType === 'resource'){
                 // valueset should be valid json
                 $resource = json_decode($valueSetValue);
                 if (is_null($resource)) {
-                    $errors .= "Ontology Id " . $id . " - Invalid JSon : " . json_last_error_msg() . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Invalid JSon : " . json_last_error_msg() . "\n";
                 }
             }
 
             // test priority max fetch
             $priorityMaxFetch = trim($priorityMaxFetches[$key]);
             if ($priorityMaxFetch){
-                if (!!ctype_digit($priorityMaxFetch)){
-                    $errors .= "Ontology Id " . $id . " - Priority Max Fetch should be an integer - " . $priorityMaxFetch . "\n";
+                if (!ctype_digit($priorityMaxFetch)){
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Priority Max Fetch should be an integer - " . $this->forDialog($priorityMaxFetch) . "\n";
                 }
             }
         }
 
         return $errors;
+    }
+
+    /**
+     * For a settings-check error: if the latest request failed because a redirect was refused,
+     * where it pointed and how to fix it (starting " - "), else ''. $probeSuffix is the path the
+     * check added to the configured URL (e.g. '/metadata'): it is taken off the target, so the URL
+     * shown is the one to enter. The target comes from the remote server, so it is escaped.
+     */
+    private function refusedRedirectAdvice(string $probeSuffix = ''): string
+    {
+        if ($this->lastRedirectIncomplete) {
+            return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
+                . " or https, or to a server that did not answer). Enter the URL they end at";
+        }
+        if ($this->lastRefusedRedirect === null) {
+            return '';
+        }
+        $target = FhirRequestPolicy::withoutQuery($this->lastRefusedRedirect);
+        $suffixAt = strlen($target) - strlen($probeSuffix);
+        if ($probeSuffix !== '' && $suffixAt > 0 && substr($target, $suffixAt) === $probeSuffix) {
+            $target = substr($target, 0, $suffixAt);
+        }
+        $advice = " - the server redirected the request" . ($target !== '' ? " to '" . $this->forDialog($target) . "'" : '');
+        if ($this->lastRefusalByFallback) {
+            return $advice . ", and redirects are never followed when PHP's curl extension is unavailable or can't"
+                . " complete the request. Enter the URL it redirects to";
+        }
+        return $advice . ", and redirects are not followed. Enter the URL it redirects to (the better fix), or tick"
+            . " this ontology's \"Follow HTTP redirects from this ontology's FHIR server and token endpoint\"";
+    }
+
+    /** Text from a setting or a remote server, escaped for the settings dialog, which shows errors as HTML. */
+    private function forDialog($text): string
+    {
+        return htmlspecialchars((string) $text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 
 
@@ -276,12 +329,14 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
 
             $fhirAuthType = $thisCategory['authentication-type'];
 
+            // (this ontology's server only: off unless ticked, so isWithinBase() decides where requests go)
+            $followRedirects = FhirRequestPolicy::isTicked($thisCategory['follow-redirects'] ?? null);
             if ('cc' === $fhirAuthType){
                 $tokenEndpoint = $thisCategory['cc-token-endpoint'];
                 $clientId = $thisCategory['cc-client-id'];
                 $clientSecret = $thisCategory['cc-client-secret'];
 
-                $authToken = $this->getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret);
+                $authToken = $this->getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret, $followRedirects);
                 if ($authToken !== false) {
                     $headers[] = 'Authorization: Bearer ' . $authToken;
                 }
@@ -329,7 +384,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     }
                     $url = $fhirServerUrl . "/ValueSet/\$expand?" . http_build_query($expandParams);
 
-                    $json = $this->httpGet($url, $headers, $fhirServerUrl);
+                    $json = $this->httpGet($url, $headers, $fhirServerUrl, $followRedirects);
                 }
                 else {
                     // valueset is json
@@ -360,7 +415,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     $postData = json_encode($postData, JSON_UNESCAPED_SLASHES);
 
                     $url = $fhirServerUrl . '/ValueSet/$expand';
-                    $json = $this->httpPost($url, $postData, $contentType, $headers, $fhirServerUrl);
+                    $json = $this->httpPost($url, $postData, $contentType, $headers, $fhirServerUrl, $followRedirects);
                 }
                 if ($json === false) {
                     $fhirFailed = true;
@@ -695,16 +750,22 @@ EOD;
      *   not been saved yet pass the same value as both $fullUrl and $base, which
      *   validates well-formedness only (isWithinBase(x, x) is trivially true), not
      *   containment.
+     * @param bool $followRedirects The ontology's "Follow HTTP redirects" setting: false (the
+     *   default) refuses a redirect, so isWithinBase() decides where every request goes.
      */
-    public function httpGet($fullUrl, $headers, $base)
+    public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
     {
+        $this->lastRefusedRedirect = null;
+        $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
+        $followRedirects = (bool) $followRedirects;
         if (!FhirRequestPolicy::isWithinBase($fullUrl, $base)) {
             error_log('AdvancedFhirOntologyExternalModule: httpGet refused URL outside configured base - url='
                 . $this->urlForLogging($fullUrl) . ' base=' . $this->urlForLogging($base));
             return false;
         }
         $timeout = $this->getFhirTimeout();
-        $curlResult = $this->curlGetWithTotalTimeout($fullUrl, $headers, $timeout);
+        $curlResult = $this->curlGetWithTotalTimeout($fullUrl, $headers, $timeout, $followRedirects);
         if ($curlResult !== null) {
             return $curlResult;
         }
@@ -719,8 +780,8 @@ EOD;
             foreach ($headers as $hvalue) {
                 $headerText .= $hvalue . "\r\n";
             }
-            // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-            // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
+            // (never follows redirects, whatever the ontology's setting says: the stream wrapper would
+            // send the Authorization header on to wherever one points)
             $http_array = array('method' => 'GET', 'header' => $headerText, 'timeout' => $timeout, 'follow_location' => 0);
             // If using a proxy
             if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
@@ -740,7 +801,9 @@ EOD;
             // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
-                error_log('AdvancedFhirOntologyExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
+                $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
+                    'configure the URL it points to (the file_get_contents fallback, used when curl is unavailable or'
+                    . ' cannot complete the request, never follows redirects)', true);
                 $content = false;
             }
         } else {
@@ -751,28 +814,112 @@ EOD;
     }
 
     /**
+     * Core's own http_get()/http_post() follow up to 10 redirects; this module does that only
+     * for an ontology whose "Follow HTTP redirects" setting is ticked. Otherwise a redirect is
+     * refused (see curlResult()), so FhirRequestPolicy::isWithinBase() - checked before the
+     * request - decides where every request goes.
+     *
+     * @param mixed $curl
+     */
+    private function setCurlRedirectOptions($curl, $followRedirects, bool $isPost = false): void
+    {
+        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, (bool) $followRedirects);
+        if ($followRedirects) {
+            curl_setopt($curl, CURLOPT_AUTOREFERER, true);
+            curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+            // (http and https only - not ftp, which libcurl would otherwise follow too)
+            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
+            } else {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            }
+            if ($isPost) {
+                // (a POST stays a POST, body and all: on a 301/302/303 libcurl would otherwise drop the
+                // body but keep CURLOPT_CUSTOMREQUEST's POST, so a token request would arrive empty)
+                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
+            }
+        }
+    }
+
+    /**
+     * What a curl helper returns for a finished request - see curlGetWithTotalTimeout()'s
+     * docblock. A redirect that wasn't followed is a definite failure (false), recorded for
+     * validateSettings() and logged with where it pointed.
+     *
+     * @param mixed $response
+     * @param mixed $info curl_getinfo()'s array
+     * @return string|false|null
+     */
+    private function curlResult($fullUrl, $response, $info, $followRedirects)
+    {
+        $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
+        if (FhirRequestPolicy::isRedirectStatus($status)) {
+            if (!$followRedirects) {
+                $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
+                    'configure the URL it points to, or tick the ontology\'s "Follow HTTP redirects" setting');
+                return false;
+            }
+            // (still a redirect after following: more than 10, to a scheme other than http/https, or
+            // somewhere curl couldn't reach)
+            $this->lastRedirectIncomplete = true;
+            error_log('AdvancedFhirOntologyExternalModule: could not follow the redirects from ' . $this->urlForLogging($fullUrl)
+                . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
+            return false;
+        }
+        if ($status == 404 || $status == 407 || $status >= 500) {
+            return false;
+        }
+        if ($status != 0) {
+            return $response;
+        }
+        return null;
+    }
+
+    /** Where the latest httpGet()/httpPost() was redirected to, if it refused to follow ('' when nowhere was named), else null. */
+    public function getLastRefusedRedirect(): ?string
+    {
+        return $this->lastRefusedRedirect;
+    }
+
+    /**
+     * Record and log a redirect that wasn't followed, as a failed request.
+     *
+     * @param mixed $target where the response pointed (curl's redirect_url, or the Location header)
+     */
+    private function refuseRedirect(string $fromUrl, $target, string $why, bool $byFallback = false): void
+    {
+        $this->lastRefusalByFallback = $byFallback;
+        $target = is_string($target) ? FhirRequestPolicy::resolveLocation($target, $fromUrl) : null;
+        $this->lastRefusedRedirect = ($target !== null && $target !== '') ? $this->urlForLogging($target) : '';
+        error_log('AdvancedFhirOntologyExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
+            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
+            . ' - ' . $why);
+    }
+
+    /**
      * This module's own copy of REDCap core's http_get()'s curl path (see
      * Config/init_functions.php), kept intentionally close to its option set,
-     * with one addition: CURLOPT_TIMEOUT, bounding the entire request rather than
-     * just the connect phase. Existing purely to close that one gap - if REDCap
-     * core's own curl handling changes, this module's copy does not follow it
-     * automatically and would need updating to match.
+     * with two differences: CURLOPT_TIMEOUT, bounding the entire request rather
+     * than just the connect phase; and redirects, which core always follows but
+     * this follows only for an ontology whose "Follow HTTP redirects" setting is
+     * ticked (see setCurlRedirectOptions()). If REDCap core's own curl handling
+     * changes, this module's copy does not follow it automatically and would need
+     * updating to match.
      *
      * @return string|false|null Response body on success; false on a definite
-     *   failure (curl reported 404/407/5xx); null if curl is unavailable, or
+     *   failure (curl reported 404/407/5xx, or a redirect it was told not to
+     *   follow); null if curl is unavailable, or
      *   curl could not complete the request at all (http_code 0) - callers
      *   should fall back to something else in that case, matching core's own
      *   http_get()'s fallback to file_get_contents in exactly the same situation.
      */
-    private function curlGetWithTotalTimeout($fullUrl, $headers, $timeout)
+    private function curlGetWithTotalTimeout($fullUrl, $headers, $timeout, $followRedirects = false)
     {
         if (!function_exists('curl_init')) {
             return null;
         }
         $curl = curl_init();
-        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($curl, CURLOPT_AUTOREFERER, true);
-        curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+        $this->setCurlRedirectOptions($curl, $followRedirects);
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
@@ -795,25 +942,26 @@ EOD;
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
         curl_close($curl);
-        if (isset($info['http_code']) && ($info['http_code'] == 404 || $info['http_code'] == 407 || $info['http_code'] >= 500)) {
-            return false;
-        }
-        if (isset($info['http_code']) && $info['http_code'] != 0) {
-            return $response;
-        }
-        return null;
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects);
     }
 
-    /** @param string $base See httpGet()'s docblock - identical containment check. */
-    public function httpPost($fullUrl, $postData, $contentType, $headers, $base)
+    /**
+     * @param string $base See httpGet()'s docblock - identical containment check.
+     * @param bool $followRedirects See httpGet()'s docblock.
+     */
+    public function httpPost($fullUrl, $postData, $contentType, $headers, $base, $followRedirects = false)
     {
+        $this->lastRefusedRedirect = null;
+        $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
+        $followRedirects = (bool) $followRedirects;
         if (!FhirRequestPolicy::isWithinBase($fullUrl, $base)) {
             error_log('AdvancedFhirOntologyExternalModule: httpPost refused URL outside configured base - url='
                 . $this->urlForLogging($fullUrl) . ' base=' . $this->urlForLogging($base));
             return false;
         }
         $timeout = $this->getFhirTimeout();
-        $curlResult = $this->curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout);
+        $curlResult = $this->curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects);
         if ($curlResult !== null) {
             return $curlResult;
         }
@@ -840,8 +988,8 @@ EOD;
                 'header' => "Content-type: $contentType" . "\r\n" . $headerText . "Content-Length: " . strlen($param_string) . "\r\n",
                 'content' => $param_string,
                 'timeout' => $timeout,
-                // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-                // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
+                // (never follows redirects, whatever the ontology's setting says: the stream wrapper would
+                // send the Authorization header on to wherever one points)
                 'follow_location' => 0
             );
             // If using a proxy
@@ -858,7 +1006,9 @@ EOD;
             // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
             // rather than an empty answer)
             if ($content !== false && FhirRequestPolicy::isRedirectResponse($http_response_header ?? [])) {
-                error_log('AdvancedFhirOntologyExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
+                $this->refuseRedirect($fullUrl, FhirRequestPolicy::redirectLocation($http_response_header ?? []),
+                    'configure the URL it points to (the file_get_contents fallback, used when curl is unavailable or'
+                    . ' cannot complete the request, never follows redirects)', true);
                 $content = false;
             }
 
@@ -882,8 +1032,8 @@ EOD;
     /**
      * This module's own copy of REDCap core's http_post()'s curl path (see
      * Config/init_functions.php), kept intentionally close to its option set,
-     * with two differences: CURLOPT_TIMEOUT (see curlGetWithTotalTimeout()'s
-     * docblock - the same reasoning applies here), and building the final header
+     * with three differences: CURLOPT_TIMEOUT and redirects (see
+     * curlGetWithTotalTimeout()'s docblock - the same reasoning applies here), and building the final header
      * list once rather than in two passes. Core's own http_post() first sets
      * CURLOPT_HTTPHEADER for the content-type header (when not form-urlencoded),
      * then - if custom headers are also present - overwrites it entirely with
@@ -896,7 +1046,7 @@ EOD;
      * @return string|false|null Same meaning as curlGetWithTotalTimeout()'s
      *   return value - see its docblock.
      */
-    private function curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout)
+    private function curlPostWithTotalTimeout($fullUrl, $postData, $contentType, $headers, $timeout, $followRedirects = false)
     {
         if (!function_exists('curl_init')) {
             return null;
@@ -911,9 +1061,7 @@ EOD;
         $curl = curl_init();
         curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
-        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($curl, CURLOPT_AUTOREFERER, true);
-        curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+        $this->setCurlRedirectOptions($curl, $followRedirects, true);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
         curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($curl, CURLOPT_CUSTOMREQUEST, 'POST');
@@ -939,16 +1087,10 @@ EOD;
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
         curl_close($curl);
-        if (isset($info['http_code']) && ($info['http_code'] == 404 || $info['http_code'] == 407 || $info['http_code'] >= 500)) {
-            return false;
-        }
-        if (isset($info['http_code']) && $info['http_code'] != 0) {
-            return $response;
-        }
-        return null;
+        return $this->curlResult($fullUrl, $response, $info, $followRedirects);
     }
 
-    public function getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret)
+    public function getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret, $followRedirects = false)
     {
         $now = time();
         // Keyed by the endpoint, client ID, AND client secret (not just the
@@ -992,7 +1134,7 @@ EOD;
 
         $clear = true;
         try {
-            $response = $this->httpPost($tokenEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $tokenEndpoint);
+            $response = $this->httpPost($tokenEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $tokenEndpoint, $followRedirects);
             // a false or unparseable response decodes to null, and array_key_exists(null)
             // is a fatal TypeError on PHP 8
             $responseJson = is_string($response) ? json_decode($response, true) : null;

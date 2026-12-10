@@ -59,6 +59,13 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   rest; the External Modules framework still stores these as plain text. The stored value does **not** migrate: after
   upgrading, re-enter the client secret / password for each ontology category, or lookups will fail silently (an empty
   result list with no error shown).
+- ***Redirects are not followed unless an ontology allows them*** - Every URL the module builds is checked against
+  the ontology's configured server before it is sent, but REDCap core's HTTP helpers follow redirects after that check,
+  so a terminology server (or anything able to answer for it) could send requests to an address the check would have
+  refused, such as `http://169.254.169.254/`. Now a redirect from an ontology's FHIR server or token endpoint fails the
+  request, unless that ontology's `Follow HTTP redirects from this ontology's FHIR server and token endpoint` setting is ticked. Saving the
+  module settings names the URL a server redirected to; at lookup time the PHP error log does. The better fix for a
+  server that redirects (for example `http://` to `https://`) is to enter the URL it redirects to.
 - ***More robust error handling*** - Responses that are not valid JSON, and expansions missing `code`, `display`, or
   `system`, are now handled explicitly instead of producing PHP warnings or storing a malformed code.
 
@@ -150,6 +157,11 @@ For each ontology the following settings are available.
     your saved REDCap username and password, because each pair looks like a login form. Clear them before saving
     unless they hold the real credentials - otherwise your REDCap login is saved in the module settings, and sent to
     the FHIR server if that authentication type is selected.
+  * ***Follow HTTP redirects from this ontology's FHIR server and token endpoint*** - Off by default: a redirect from this ontology's FHIR
+    server or token endpoint makes the request fail (the settings check names where it pointed), so every request stays
+    on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't
+    possible. It applies to this ontology only. Redirects are never followed when PHP's curl extension is unavailable,
+    since that fallback would send the credentials on to wherever the redirect points.
   * ***ValueSet Type*** - What form the valueset field takes, this can either be `ValueSet URL` in which case the 
     ValueSet setting is the url of the valueset to use. Alternatively the type can be `ValueSet Resource (JSON)` in 
     which case the ValueSet setting should be a JSON representation of the ValueSet Resource. Using a ValueSet resource

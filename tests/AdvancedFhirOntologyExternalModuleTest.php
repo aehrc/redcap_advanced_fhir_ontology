@@ -725,4 +725,261 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
 
         $this->assertStringContainsString("<option value='cat1'>Category One</option>", $html);
     }
+
+    // --- Redirects: refused unless the ontology's "Follow HTTP redirects" is ticked ---
+
+    /** @return array<string, list<mixed>> one ontology's settings as the config dialog submits them */
+    private function settingsForCheck(array $overrides = []): array
+    {
+        $one = array_merge([
+            'ontology-id' => 'ont', 'ontology-name' => 'Ontology', 'code-template' => '', 'display-template' => '',
+            'return-no-result' => false, 'no-result-label' => '', 'no-result-code' => '',
+            'fhir-api-url' => 'http://ts.example.test/fhir', 'authentication-type' => 'none',
+            'cc-token-endpoint' => '', 'cc-client-id' => '', 'cc-client-secret' => '',
+            'basic-user-id' => '', 'basic-user-password' => '', 'valueset-type' => 'url',
+            'valueset' => 'http://example.test/vs', 'priority-codes' => '', 'priority-max-fetch' => '', 'banned-codes' => '',
+        ], $overrides);
+        return array_map(fn ($value) => [$value], $one);
+    }
+
+    public function testByDefaultCurlIsToldNotToFollowRedirects(): void
+    {
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir');
+        $this->module->httpPost('https://example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap'], 'https://example.test/fhir');
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertFalse($call['follow_location'], $call['method']);
+            $this->assertNull($call['max_redirs'], $call['method']);
+        }
+    }
+
+    public function testByDefaultARedirectIsAFailureAndRecordsWhereItPointed(): void
+    {
+        FakeHttpTransport::$response = '<html>Moved</html>';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'http://user:pw@169.254.169.254/latest/meta-data/';
+
+        $this->assertFalse($this->module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir'));
+        $this->assertSame('http://169.254.169.254/latest/meta-data/', $this->module->getLastRefusedRedirect(), 'credentials stripped');
+
+        FakeHttpTransport::$httpCode = 307;
+        $this->assertFalse($this->module->httpPost('https://auth.example.test/token', 'grant_type=client_credentials',
+            'application/x-www-form-urlencoded', ['User-Agent: Redcap'], 'https://auth.example.test/token'), 'a token endpoint redirect too');
+
+        FakeHttpTransport::$httpCode = 200;
+        $this->assertSame('<html>Moved</html>', $this->module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir'));
+        $this->assertNull($this->module->getLastRefusedRedirect(), 'reset by the next call');
+
+        FakeHttpTransport::$httpCode = 304;
+        $this->module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir');
+        $this->assertNull($this->module->getLastRefusedRedirect(), '304 is not a redirect');
+    }
+
+    public function testOnlyTheOntologyThatTicksItFollowsRedirects(): void
+    {
+        $this->module->subSettings['site-category-list'] = [
+            $this->category(['ontology-id' => 'follows', 'follow-redirects' => true,
+                'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+                'cc-client-id' => 'id', 'cc-client-secret' => 'secret']),
+            $this->category(['ontology-id' => 'refuses']),
+        ];
+        FakeHttpTransport::$response = json_encode(['access_token' => 'tok-1', 'expires_in' => 3600, 'expansion' => ['contains' => []]]);
+
+        $this->module->searchOntology('follows', 'term', 20);
+        $followCount = count(FakeHttpTransport::$calls);
+        $this->module->searchOntology('refuses', 'term', 20);
+        $followCalls = array_slice(FakeHttpTransport::$calls, 0, $followCount);
+        $refuseCalls = array_slice(FakeHttpTransport::$calls, $followCount);
+
+        $this->assertCount(2, $followCalls, 'token POST, then the $expand');
+        $this->assertSame('POST', $followCalls[0]['method']);
+        foreach ($followCalls as $call) {
+            $this->assertTrue($call['follow_location'], $call['method']);
+            $this->assertSame(10, $call['max_redirs'], $call['method']);
+            $this->assertSame(defined('CURLOPT_REDIR_PROTOCOLS_STR') ? 'http,https' : (CURLPROTO_HTTP | CURLPROTO_HTTPS),
+                $call['redir_protocols'], $call['method'] . ': http and https only');
+        }
+        $this->assertSame(CURL_REDIR_POST_ALL, $followCalls[0]['post_redir'], 'the token POST keeps its body across a redirect');
+        $this->assertNull($followCalls[1]['post_redir'], 'GET');
+
+        $this->assertCount(1, $refuseCalls);
+        $this->assertFalse($refuseCalls[0]['follow_location'], 'the other ontology is unaffected');
+    }
+
+    public function testTheSettingsCheckNamesTheOntologyTheRefusedRedirectAndBothFixes(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 301;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("Ontology Id ont - Failed to get metadata for fhir server at 'http://ts.example.test/fhir'", $errors);
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir',", $errors,
+            'the URL to enter: /metadata, which the check added, taken off');
+        $this->assertStringContainsString('Enter the URL it redirects to', $errors);
+        $this->assertStringContainsString('Follow HTTP redirects from this ontology', $errors);
+    }
+
+    public function testTheSettingsCheckReportsARefusedTokenEndpointRedirect(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 307;
+        FakeHttpTransport::$redirectUrl = 'https://other.test/token';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString(
+            "Failed to get Authentication Token for fhir server at 'https://auth.example.test/token' - the server redirected the request to 'https://other.test/token'",
+            $errors);
+    }
+
+    public function testTheSettingsCheckEscapesTheRedirectTargetAndTheConfiguredUrls(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://evil.test/"><script>alert(1)</script>';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'fhir-api-url' => 'https://ts.example.test/fhir"><img src=x onerror=alert(1)>',
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token"><b>',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString('Failed to get metadata', $errors);
+        $this->assertStringContainsString('Failed to get Authentication Token', $errors);
+        $this->assertStringContainsString('&lt;script&gt;', $errors);
+        foreach (['<script>', '<img', '<b>'] as $markup) {
+            $this->assertStringNotContainsString($markup, $errors);
+        }
+    }
+
+    public function testTheSettingsCheckUsesTheSubmittedSettingNotTheStoredOne(): void
+    {
+        // (stored: not ticked; the admin ticks it in this save)
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertStringNotContainsString('redirect', $errors);
+        $this->assertTrue(FakeHttpTransport::$calls[0]['follow_location']);
+
+        // ...and the other way round: stored ticked, unticked in this save
+        FakeHttpTransport::reset();
+        $this->module->subSettings['site-category-list'] = [$this->category(['ontology-id' => 'ont', 'follow-redirects' => true])];
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['follow-redirects' => false]));
+        $this->assertFalse(FakeHttpTransport::$calls[0]['follow_location']);
+        $this->assertStringContainsString('redirected the request to', $errors);
+    }
+
+    public function testTheSettingsCheckDoesNotSayTickTheSettingWhenTheFallbackRefused(): void
+    {
+        // (curl can't complete the request; the file_get_contents fallback, which never follows, gets a 302)
+        $module = new class extends AdvancedFhirOntologyExternalModule {
+            #[\Override]
+            public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
+            {
+                $refuse = new \ReflectionMethod(AdvancedFhirOntologyExternalModule::class, 'refuseRedirect');
+                $refuse->invoke($this, $fullUrl, 'https://ts.example.test/fhir/metadata', 'test', true);
+                return false;
+            }
+        };
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir'", $errors);
+        $this->assertStringContainsString("curl extension is unavailable or can't complete the request", $errors);
+        $this->assertStringNotContainsString('tick', $errors);
+    }
+
+    public function testTheSettingsCheckSuggestsTheTargetWithoutItsQueryString(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata?_format=json';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir',", $errors);
+    }
+
+    public function testARelativeLocationIsReportedAsAFullUrl(): void
+    {
+        $module = new class extends AdvancedFhirOntologyExternalModule {
+            #[\Override]
+            public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
+            {
+                $refuse = new \ReflectionMethod(AdvancedFhirOntologyExternalModule::class, 'refuseRedirect');
+                $refuse->invoke($this, $fullUrl, '/r4/metadata', 'test', true);
+                return false;
+            }
+        };
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'http://ts.example.test/r4'", $errors);
+    }
+
+    public function testARedirectChainCurlCannotFinishIsReportedWhenFollowing(): void
+    {
+        // (following, but curl ends on a redirect: too many, a non-http(s) Location, or an unreachable target)
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 302;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertStringContainsString("redirects could not be followed to the end", $errors);
+        $this->assertStringNotContainsString('tick', $errors);
+    }
+
+    public function testTheSettingsCheckEscapesTheValuesItReportsAsIllegal(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'ontology-id' => 'x<b>', 'ontology-name' => '<img src=x onerror=alert(1)>',
+            'code-template' => '<i>${CODE}', 'display-template' => '<u>', 'priority-max-fetch' => '<s>',
+        ]));
+
+        $this->assertStringContainsString('has illegal characters', $errors);
+        $this->assertStringContainsString('Priority Max Fetch should be an integer - &lt;s&gt;', $errors);
+        foreach (['<b>', '<img', '<i>', '<u>', '<s>'] as $markup) {
+            $this->assertStringNotContainsString($markup, $errors);
+        }
+    }
+
+    public function testPriorityMaxFetchAcceptsAnIntegerAndReportsAnythingElse(): void
+    {
+        // (the check was inverted from the first commit: a number couldn't be saved, and anything else could)
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $this->assertStringNotContainsString('Priority Max Fetch',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => '5'])));
+        $this->assertStringContainsString('Priority Max Fetch should be an integer',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => 'abc'])));
+        $this->assertStringNotContainsString('Priority Max Fetch',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => ''])), 'blank is allowed');
+    }
+
+    public function testTheSettingsCheckEscapesADuplicatedName(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+        $settings = $this->settingsForCheck(['ontology-name' => 'A & B "x"']);
+        foreach ($settings as $key => $values) {
+            $settings[$key][] = $key === 'ontology-id' ? 'ont2' : $values[0];
+        }
+
+        $errors = (string) $this->module->validateSettings($settings);
+
+        $this->assertStringContainsString('Ontology name is a duplicate - A &amp; B &quot;x&quot;', $errors);
+    }
 }
