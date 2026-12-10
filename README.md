@@ -78,10 +78,12 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   and 5xx did, so a 401 passed the settings check and a refused lookup was read as an empty result, showing the
   ontology's "No Results Found" entry). The settings check names the status.
 - ***No lookup without the token it needs*** - With `OAuth2 Client Credentials`, a lookup used to be sent without a token
-  when none could be obtained. Now it isn't sent.
+  when none could be obtained. Now it isn't sent. The settings check now gets the token first and sends it with its
+  `/metadata` request, as lookups do, so a server that protects `/metadata` passes.
 - ***A request that runs out of time isn't sent again*** - When curl gave up at the timeout, the module sent the same
   request again through the `file_get_contents` fallback, doubling the wait. Now the fallback is only used when curl is
-  unavailable or can't connect. A redirect chain that stops part-way is reported as unfinished.
+  unavailable or the connection fails outright (refused, or a host name that doesn't resolve); a connection that times
+  out isn't tried again either. A redirect chain that stops part-way is reported as unfinished.
 - ***A token endpoint that answers 303 gets a GET*** - With redirects followed, a POST keeps its method and body across a
   301 or 302 (and a 307 or 308), and becomes a GET after a 303, as HTTP defines.
 - ***Settings errors show URLs and names as they are*** - REDCap shows the settings check's errors as plain text, so a

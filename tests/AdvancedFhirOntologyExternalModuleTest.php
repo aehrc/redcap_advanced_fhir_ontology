@@ -1253,4 +1253,74 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->assertStringContainsString('redirected the request', $errors);
         $this->assertStringNotContainsString('HTTP 401', $errors);
     }
+
+    // --- review fixes ---
+
+    public function testWithClientCredentialsTheMetadataProbeGoesWithTheToken(): void
+    {
+        FakeHttpTransport::$response = json_encode(['access_token' => 'tok-1', 'expires_in' => 3600, 'resourceType' => 'CapabilityStatement']);
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $this->assertStringNotContainsString('Failed', $errors);
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url'], 'the token first');
+        $this->assertSame('http://ts.example.test/fhir/metadata', FakeHttpTransport::$calls[1]['url']);
+        $this->assertContains('Authorization: Bearer tok-1', FakeHttpTransport::$calls[1]['headers']);
+        $this->assertNotContains('Authorization: Basic ' . base64_encode('id:secret'), FakeHttpTransport::$calls[1]['headers'],
+            'the client secret only goes to the token endpoint');
+    }
+
+    public function testTheMetadataErrorStillComesFirst(): void
+    {
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 503;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $metadataAt = strpos($errors, 'Ontology Id ont - Failed to get metadata');
+        $tokenAt = strpos($errors, 'Failed to get Authentication Token');
+        $this->assertNotFalse($metadataAt);
+        $this->assertNotFalse($tokenAt);
+        $this->assertLessThan($tokenAt, $metadataAt);
+    }
+
+    public function testTheLogLeavesOutTheQueryAUserTyped(): void
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'fhirlog');
+        $previous = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            FakeHttpTransport::$response = '{}';
+            FakeHttpTransport::$httpCode = 404;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            FakeHttpTransport::$httpCode = 0;
+            FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            FakeHttpTransport::$errno = 60;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            $logged = (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', $previous);
+            @unlink($log);
+        }
+        $this->assertSame(3, substr_count($logged, 'https://example.test/fhir/ValueSet/$expand'));
+        $this->assertStringNotContainsString('asthma', $logged);
+    }
+
+    public function testAMissingCaBundleIsNotBlamedOnTheServer(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 77;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $errors);
+        $this->assertStringNotContainsString('Skip TLS', $errors, 'turning checks off is not the fix');
+    }
 }
