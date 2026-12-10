@@ -1352,7 +1352,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc',
             'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
         $logged = $this->captureLog(fn () => $this->module->searchOntology('test-cat', 'term', 20));
-        $this->assertStringContainsString('Failed to negotiate auth token : https://auth.example.test/token answered HTTP 401: invalid_client', $logged);
+        $this->assertStringContainsString('Failed to negotiate auth token : https://auth.example.test/token answered HTTP 401: "invalid_client - Client <b>authentication</b> failed"', $logged);
     }
 
     public function testWhenTheTokenFailsTheProbesRefusalIsNotASecondError(): void
@@ -1425,5 +1425,38 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
 
         $this->assertStringContainsString('redirected the request', $errors);
         $this->assertStringNotContainsString('no answer within', $errors);
+    }
+
+    public function testATokenEndpointCannotForgeALogLine(): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
+        FakeHttpTransport::$response = '{"error":"x\\nForged: line"}';
+        FakeHttpTransport::$httpCode = 400;
+
+        $logged = $this->captureLog(fn () => $this->module->searchOntology('test-cat', 'term', 20));
+
+        $this->assertStringContainsString('answered HTTP 400: "x\\nForged: line"', $logged);
+        $this->assertStringNotContainsString("\nForged", $logged);
+    }
+
+    public function testAnOauthErrorOn400StillPointsAtTheAuthenticationSettings(): void
+    {
+        FakeHttpTransport::$response = '{"error":"unauthorized_client"}';
+        FakeHttpTransport::$httpCode = 400;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret']));
+
+        $this->assertStringContainsString('answered HTTP 400 (check the authentication settings): unauthorized_client', $errors);
+    }
+
+    public function testAProxyRefusingAnHttpsConnectIsNamedAndNotRetriedOnTheFallback(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 56;
+        FakeHttpTransport::$connectCode = 407;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('the proxy refused the request (HTTP 407)', $errors);
     }
 }

@@ -318,7 +318,8 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
         }
         if ($this->lastHttpStatus !== null) {
             return ' - the server answered HTTP ' . $this->lastHttpStatus
-                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '')
+                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 || $this->oauthError() !== ''
+                    ? ' (check the authentication settings)' : '')
                 . $this->forDialog($this->oauthError());
         }
         if ($this->lastTimedOut) {
@@ -1044,6 +1045,12 @@ EOD;
         if ($status != 0) {
             return $response;
         }
+        if (is_array($info) && (int) ($info['http_connectcode'] ?? 0) === 407) {
+            // (the proxy wants credentials: the fallback would go through the same proxy)
+            $this->lastHttpStatus = 407;
+            error_log('AdvancedFhirOntologyExternalModule: the proxy refused the request to ' . $this->requestForLogging($fullUrl) . ' (HTTP 407)');
+            return false;
+        }
         if ($errno === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
             $this->lastTimedOut = true;
@@ -1141,6 +1148,10 @@ EOD;
         }
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
+        if (is_array($info)) {
+            // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
+            $info['http_connectcode'] = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
+        }
         return $this->curlResult($fullUrl, $response, $info, $followRedirects, curl_errno($curl));
     }
 
@@ -1285,6 +1296,10 @@ EOD;
         }
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
+        if (is_array($info)) {
+            // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
+            $info['http_connectcode'] = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
+        }
         return $this->curlResult($fullUrl, $response, $info, $followRedirects, curl_errno($curl));
     }
 
@@ -1338,7 +1353,7 @@ EOD;
             $responseJson = is_string($response) ? json_decode($response, true) : null;
             if ($response === false && $this->lastHttpStatus !== null) {
                 error_log("Failed to negotiate auth token : " . $this->requestForLogging($tokenEndpoint) . " answered HTTP " . $this->lastHttpStatus
-                    . $this->oauthError());
+                    . ($this->oauthError() !== '' ? ': ' . json_encode(substr($this->oauthError(), 2), JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES) : ''));
             } elseif (!is_array($responseJson)) {
                 error_log("Failed to negotiate auth token : no parseable response from " . $this->urlForLogging($tokenEndpoint));
             } elseif (array_key_exists('access_token', $responseJson)) {
