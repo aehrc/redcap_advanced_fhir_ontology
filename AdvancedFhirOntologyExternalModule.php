@@ -52,6 +52,15 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
     /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
     private bool $lastCaBundleFailure = false;
 
+    /** Whether the latest certificate failure was on a server a redirect led to, not the configured one. */
+    private bool $lastTlsAfterRedirect = false;
+
+    /** Whether the latest request ran out of time. */
+    private bool $lastTimedOut = false;
+
+    /** The start of the latest refused response's body (an OAuth2 error, an OperationOutcome), else null. */
+    private ?string $lastErrorBody = null;
+
     /** The latest request's status, if the server refused it (400 or above), else null. */
     private ?int $lastHttpStatus = null;
 
@@ -231,7 +240,9 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     }
                 }
                 $metadata = $this->httpGet($fhirUrl . '/metadata', $metadataHeaders, $fhirUrl, $followRedirects, $skipTls);
-                if ($metadata === FALSE) {
+                // (a 401/403 without the token that failed is the token error, already reported)
+                $refusedForNoToken = $tokenErrors !== '' && in_array($this->lastHttpStatus, [401, 403], true);
+                if ($metadata === FALSE && !$refusedForNoToken) {
                     $errors .= "Ontology Id " . $this->forDialog($ontologyIdValues[$key]) . " - Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->requestFailureAdvice('/metadata') . "\n";
                 }
                 $errors .= $tokenErrors;
@@ -266,6 +277,20 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
     }
 
     /**
+     * The OAuth2 error in the latest refused response's body (RFC 6749 5.2), as ": error - description",
+     * or '' if there isn't one. From the remote server: the caller escapes it.
+     */
+    private function oauthError(): string
+    {
+        $body = $this->lastErrorBody !== null ? json_decode($this->lastErrorBody, true) : null;
+        if (!is_array($body) || !isset($body['error']) || !is_string($body['error'])) {
+            return '';
+        }
+        $description = isset($body['error_description']) && is_string($body['error_description']) ? ' - ' . $body['error_description'] : '';
+        return ': ' . substr($body['error'] . $description, 0, 300);
+    }
+
+    /**
      * For a settings-check error: why the latest request failed and how to fix it (starting " - "),
      * if it was a redirect, a certificate or a refusal, else ''. $probeSuffix is the path the check
      * added to the configured URL (e.g. '/metadata'): it is taken off a redirect target, so the URL
@@ -277,15 +302,27 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
                 . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
         }
+        if ($this->lastTlsAfterRedirect) {
+            return " - the server redirected the request, and the TLS certificate of the server it led to could not be"
+                . ' verified. Check where the redirects lead: if that server is the right one, enter its URL here and fix its'
+                . " certificate (a public certificate authority, or its certificate authority in PHP's CA bundle)";
+        }
         if ($this->lastTlsFailure) {
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . " certificate authority, expired, or for another host name). Give the server a certificate from a public"
                 . " certificate authority, add its certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile),"
                 . " or tick this ontology's \"" . self::SKIP_TLS_SETTING_NAME . "\"";
         }
+        if ($this->lastHttpStatus === 407) {
+            return " - the proxy refused the request (HTTP 407): check the proxy settings in REDCap's Control Center";
+        }
         if ($this->lastHttpStatus !== null) {
             return ' - the server answered HTTP ' . $this->lastHttpStatus
-                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '');
+                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '')
+                . $this->forDialog($this->oauthError());
+        }
+        if ($this->lastTimedOut) {
+            return ' - no answer within ' . $this->getFhirTimeout() . ' seconds (the "FHIR request timeout")';
         }
         if ($this->lastRedirectIncomplete) {
             return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
@@ -757,17 +794,17 @@ EOD;
         }
     }
 
-    /**
-     * Returns $url with any embedded userinfo (user:pass@) stripped, for safe
-     * inclusion in log messages. Falls back to the original value if it cannot
-     * be parsed as a URL.
-     */
     /** A request URL for the log: no credentials, and no query, which can hold the search a user typed. */
     private function requestForLogging($url): string
     {
         return FhirRequestPolicy::withoutQuery($this->urlForLogging($url));
     }
 
+    /**
+     * Returns $url with any embedded userinfo (user:pass@) stripped, for safe
+     * inclusion in log messages. Falls back to the original value if it cannot
+     * be parsed as a URL.
+     */
     private function urlForLogging($url)
     {
         if (!is_string($url) || '' === $url) {
@@ -903,7 +940,10 @@ EOD;
         $this->lastRedirectIncomplete = false;
         $this->lastTlsFailure = false;
         $this->lastCaBundleFailure = false;
+        $this->lastTlsAfterRedirect = false;
+        $this->lastTimedOut = false;
         $this->lastHttpStatus = null;
+        $this->lastErrorBody = null;
     }
 
     /**
@@ -997,6 +1037,7 @@ EOD;
         }
         if ($status >= 400) {
             $this->lastHttpStatus = $status;
+            $this->lastErrorBody = is_string($response) ? substr($response, 0, 2000) : null;
             error_log('AdvancedFhirOntologyExternalModule: ' . $this->requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             return false;
         }
@@ -1005,6 +1046,7 @@ EOD;
         }
         if ($errno === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
+            $this->lastTimedOut = true;
             error_log('AdvancedFhirOntologyExternalModule: no answer from ' . $this->requestForLogging($fullUrl) . ' within the timeout');
             return false;
         }
@@ -1018,6 +1060,7 @@ EOD;
         if (FhirRequestPolicy::isCertificateError($errno)) {
             // (the fallback checks the certificate too, so it would only fail again)
             $this->lastTlsFailure = true;
+            $this->lastTlsAfterRedirect = $followRedirects && is_array($info) && (int) ($info['redirect_count'] ?? 0) > 0;
             error_log('AdvancedFhirOntologyExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
                 . ' could not be verified - see the ontology\'s "' . self::SKIP_TLS_SETTING_NAME . '"');
             return false;
@@ -1049,7 +1092,7 @@ EOD;
         $target = is_string($target) ? FhirRequestPolicy::resolveLocation($target, $fromUrl) : null;
         $this->lastRefusedRedirect = ($target !== null && $target !== '') ? $this->urlForLogging($target) : '';
         error_log('AdvancedFhirOntologyExternalModule: not following a redirect from ' . $this->requestForLogging($fromUrl)
-            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
+            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode(FhirRequestPolicy::withoutQuery($this->lastRefusedRedirect), JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
     }
 
@@ -1293,7 +1336,10 @@ EOD;
             // a false or unparseable response decodes to null, and array_key_exists(null)
             // is a fatal TypeError on PHP 8
             $responseJson = is_string($response) ? json_decode($response, true) : null;
-            if (!is_array($responseJson)) {
+            if ($response === false && $this->lastHttpStatus !== null) {
+                error_log("Failed to negotiate auth token : " . $this->requestForLogging($tokenEndpoint) . " answered HTTP " . $this->lastHttpStatus
+                    . $this->oauthError());
+            } elseif (!is_array($responseJson)) {
                 error_log("Failed to negotiate auth token : no parseable response from " . $this->urlForLogging($tokenEndpoint));
             } elseif (array_key_exists('access_token', $responseJson)) {
                 // (it goes into an Authorization header: never one that could inject headers)

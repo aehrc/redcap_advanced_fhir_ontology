@@ -491,15 +491,16 @@ changes that module received in a later security audit - this closes that gap.
   request that would fall outside that (for example, one built from a malformed or hostile setting) is refused
   rather than sent. See `FhirRequestPolicy::isWithinBase()` for exactly what this does and does not cover - it is
   not a general SSRF guard (no DNS resolution, and it doesn't see redirects this module's own curl calls may still
-  follow after this check passes, since `CURLOPT_FOLLOWLOCATION` is on).
+  follow after this check passes, since `CURLOPT_FOLLOWLOCATION` was on - since fixed: see "Redirects are not followed
+  unless an ontology allows them" above).
 - ***`FHIR request timeout (seconds)` now bounds the entire request, not just connecting*** - Confirmed by reading
   REDCap core's `Config/init_functions.php`: `http_get()`/`http_post()` only ever set curl's connect timeout, never
   its total-time timeout, so a server that accepted the connection and then stalled could still hold a web server
   process open indefinitely. This module now makes its own curl calls instead of delegating to those core helpers,
   deliberately kept close to their existing option sets, with `CURLOPT_TIMEOUT` added on top. The `file_get_contents`
   fallback used when curl is unavailable already had a true end-to-end limit and is unaffected.
-- ***Known limitation, not addressed here: TLS certificate verification is disabled on every outbound HTTPS
-  request*** (`CURLOPT_SSL_VERIFYPEER` is off in `curlGetWithTotalTimeout()`/`curlPostWithTotalTimeout()`). This is
+- ***Known limitation at the time (since fixed - see "TLS certificates are now checked" above): TLS certificate
+  verification was disabled on every outbound HTTPS request*** (`CURLOPT_SSL_VERIFYPEER` is off in `curlGetWithTotalTimeout()`/`curlPostWithTotalTimeout()`). This is
   inherited unchanged from REDCap core's own `http_get()`/`http_post()`, which this module's curl calls
   deliberately mirror - confirmed identical in `Config/init_functions.php`. A network-position attacker able to
   intercept the connection to a configured FHIR server or OAuth2 token endpoint can present any certificate and
