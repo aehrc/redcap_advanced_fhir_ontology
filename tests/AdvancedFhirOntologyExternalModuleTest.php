@@ -969,4 +969,17 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->assertStringNotContainsString('Priority Max Fetch',
             (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => ''])), 'blank is allowed');
     }
+
+    public function testTheSettingsCheckEscapesADuplicatedName(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+        $settings = $this->settingsForCheck(['ontology-name' => 'A & B "x"']);
+        foreach ($settings as $key => $values) {
+            $settings[$key][] = $key === 'ontology-id' ? 'ont2' : $values[0];
+        }
+
+        $errors = (string) $this->module->validateSettings($settings);
+
+        $this->assertStringContainsString('Ontology name is a duplicate - A &amp; B &quot;x&quot;', $errors);
+    }
 }

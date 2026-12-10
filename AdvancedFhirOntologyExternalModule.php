@@ -112,7 +112,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology Name has illegal characters - " . $this->forDialog($name) . "\n";
             }
             if (array_key_exists($name, $ontologyNames)){
-                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology name is a duplicate - " . $name . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology name is a duplicate - " . $this->forDialog($name) . "\n";
             }
             else {
                 $ontologyNames[$name] = true;
