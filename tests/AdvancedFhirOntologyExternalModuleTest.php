@@ -802,7 +802,8 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
             $this->assertSame(defined('CURLOPT_REDIR_PROTOCOLS_STR') ? 'http,https' : (CURLPROTO_HTTP | CURLPROTO_HTTPS),
                 $call['redir_protocols'], $call['method'] . ': http and https only');
         }
-        $this->assertSame(CURL_REDIR_POST_ALL, $followCalls[0]['post_redir'], 'the token POST keeps its body across a redirect');
+        $this->assertSame(CURL_REDIR_POST_301 | CURL_REDIR_POST_302, $followCalls[0]['post_redir'],
+            'the token POST keeps its body across a 301 or 302 (a 303 becomes a GET)');
         $this->assertNull($followCalls[1]['post_redir'], 'GET');
 
         $this->assertCount(1, $refuseCalls);
@@ -886,7 +887,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         // (curl can't complete the request; the file_get_contents fallback, which never follows, gets a 302)
         $module = new class extends AdvancedFhirOntologyExternalModule {
             #[\Override]
-            public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
+            public function httpGet($fullUrl, $headers, $base, $followRedirects = false, $skipTls = false)
             {
                 $refuse = new \ReflectionMethod(AdvancedFhirOntologyExternalModule::class, 'refuseRedirect');
                 $refuse->invoke($this, $fullUrl, 'https://ts.example.test/fhir/metadata', 'test', true);
@@ -916,7 +917,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
     {
         $module = new class extends AdvancedFhirOntologyExternalModule {
             #[\Override]
-            public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
+            public function httpGet($fullUrl, $headers, $base, $followRedirects = false, $skipTls = false)
             {
                 $refuse = new \ReflectionMethod(AdvancedFhirOntologyExternalModule::class, 'refuseRedirect');
                 $refuse->invoke($this, $fullUrl, '/r4/metadata', 'test', true);
@@ -980,6 +981,482 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
 
         $errors = (string) $this->module->validateSettings($settings);
 
-        $this->assertStringContainsString('Ontology name is a duplicate - A &amp; B &quot;x&quot;', $errors);
+        // (REDCap shows it in a plain-text alert: only < and > are escaped)
+        $this->assertStringContainsString('Ontology name is a duplicate - A & B "x"', $errors);
+    }
+
+    // --- TLS certificate checks, refusals, timeouts, tokens ---
+
+    /** A module whose fallback requests are recorded, not made. */
+    private function moduleWithFakeFallback(): AdvancedFhirOntologyExternalModule
+    {
+        return new class extends AdvancedFhirOntologyExternalModule {
+            /** @var list<array{url: string, context: array<string, array<string, mixed>>}> */
+            public array $streamRequests = [];
+
+            /** @var array{0: string|false, 1: list<string>, 2: list<string>} */
+            public array $streamResponse = [false, [], []];
+
+            #[\Override]
+            protected function streamRequest(string $fullUrl, array $context): array
+            {
+                $this->streamRequests[] = ['url' => $fullUrl, 'context' => $context];
+                return $this->streamResponse;
+            }
+
+            /** @return array{0: string|false, 1: list<string>, 2: list<string>} */
+            public function realStreamRequest(string $fullUrl): array
+            {
+                return parent::streamRequest($fullUrl, ['http' => ['timeout' => 1]]);
+            }
+        };
+    }
+
+    public function testByDefaultCurlChecksTheCertificateAndHostName(): void
+    {
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir');
+        $this->module->httpPost('https://example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap'], 'https://example.test/fhir');
+
+        $this->assertCount(2, FakeHttpTransport::$calls);
+        foreach (FakeHttpTransport::$calls as $call) {
+            $this->assertTrue($call['verify_peer'], $call['method']);
+            $this->assertSame(2, $call['verify_host'], $call['method']);
+        }
+    }
+
+    public function testOnlyTheOntologyThatTicksSkipGoesWithoutCertificateChecks(): void
+    {
+        $this->module->subSettings['site-category-list'] = [
+            $this->category(['ontology-id' => 'skips', 'skip-tls-verify' => true,
+                'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+                'cc-client-id' => 'id', 'cc-client-secret' => 'secret']),
+            $this->category(['ontology-id' => 'checks', 'skip-tls-verify' => 'false']),
+        ];
+        FakeHttpTransport::$response = json_encode(['access_token' => 'tok-1', 'expires_in' => 3600, 'expansion' => ['contains' => []]]);
+
+        $this->module->searchOntology('skips', 'term', 20);
+        $this->module->searchOntology('checks', 'term', 20);
+
+        $this->assertCount(3, FakeHttpTransport::$calls, 'token POST and $expand, then the other $expand');
+        foreach ([0, 1] as $i) {
+            $this->assertFalse(FakeHttpTransport::$calls[$i]['verify_peer'], (string) $i);
+            $this->assertSame(0, FakeHttpTransport::$calls[$i]['verify_host'], (string) $i);
+        }
+        $this->assertTrue(FakeHttpTransport::$calls[2]['verify_peer'], 'the other ontology (a stored "false" too)');
+    }
+
+    public function testTheFallbackChecksTheCertificateUnlessSkipped(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = ['ok', ['HTTP/1.1 200 OK'], []];
+
+        $this->assertSame('ok', $module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir'));
+        $this->assertSame(['verify_peer' => true, 'verify_peer_name' => true], $module->streamRequests[0]['context']['ssl']);
+        $this->assertSame(0, $module->streamRequests[0]['context']['http']['follow_location']);
+
+        $module->httpPost('https://example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap'], 'https://example.test/fhir', false, true);
+        $this->assertSame(['verify_peer' => false, 'verify_peer_name' => false], $module->streamRequests[1]['context']['ssl']);
+    }
+
+    public function testACertificateFailureIsNotRetriedOnTheFallbackAndTheSettingsCheckExplainsIt(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir-api-url' => 'https://ts.example.test/fhir']));
+
+        $this->assertSame([], $module->streamRequests, 'not sent again on the fallback');
+        $this->assertStringContainsString("Ontology Id ont - Failed to get metadata for fhir server at 'https://ts.example.test/fhir' - the"
+            . " server's TLS certificate could not be verified", $errors);
+        $this->assertStringContainsString("PHP's CA bundle", $errors);
+        $this->assertStringContainsString("Skip TLS certificate checks for this ontology's FHIR server and token endpoint", $errors);
+    }
+
+    public function testTheSettingsCheckUsesTheSubmittedSkipSetting(): void
+    {
+        FakeHttpTransport::$response = '{}';
+
+        $this->module->validateSettings($this->settingsForCheck(['skip-tls-verify' => true]));
+        $this->assertFalse(FakeHttpTransport::$calls[0]['verify_peer']);
+
+        FakeHttpTransport::reset();
+        FakeHttpTransport::$response = '{}';
+        $this->module->validateSettings($this->settingsForCheck());
+        $this->assertTrue(FakeHttpTransport::$calls[0]['verify_peer']);
+    }
+
+    public function testAFallbackCertificateFailureIsRecognised(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        // (the warnings PHP 8.3 gives for a self-signed certificate: the last one doesn't name it)
+        $module->streamResponse = [false, [], [
+            "file_get_contents(): SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed",
+            'file_get_contents(): Failed to enable crypto',
+            'file_get_contents(https://ts.example.test/fhir/metadata): Failed to open stream: operation failed',
+        ]];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['fhir-api-url' => 'https://ts.example.test/fhir']));
+
+        $this->assertStringContainsString("the server's TLS certificate could not be verified", $errors);
+    }
+
+    public function testTheFallbackCollectsEveryWarningAndLeavesTheErrorHandlerAsItWas(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        $before = set_error_handler(null);
+        restore_error_handler();
+
+        [$content, , $warnings] = $module->realStreamRequest('file:///nonexistent/advanced-fhir-test');
+
+        $this->assertFalse($content);
+        $this->assertNotEmpty($warnings);
+        $this->assertStringContainsString('Failed to open stream', end($warnings));
+        $after = set_error_handler(null);
+        restore_error_handler();
+        $this->assertSame($before, $after);
+    }
+
+    public function testARefusalIsAFailureNamedByTheSettingsCheck(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("Failed to get metadata for fhir server at 'http://ts.example.test/fhir' - the server answered"
+            . ' HTTP 401 (check the authentication settings)', $errors);
+    }
+
+    public function testEveryStatusFrom400IsAFailure(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        foreach ([400, 401, 403, 404, 407, 410, 422, 500, 503] as $status) {
+            FakeHttpTransport::$httpCode = $status;
+            $this->assertFalse($this->module->httpGet('https://example.test/fhir/metadata', [], 'https://example.test/fhir'), (string) $status);
+        }
+        FakeHttpTransport::$httpCode = 299;
+        $this->assertSame('{"resourceType":"OperationOutcome"}', $this->module->httpGet('https://example.test/fhir/metadata', [], 'https://example.test/fhir'));
+    }
+
+    public function testARefusedLookupIsNotReadAsAnEmptyResult(): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category(['return-no-result' => true,
+            'no-result-label' => 'Nothing found', 'no-result-code' => 'NONE'])];
+        FakeHttpTransport::$response = '{"resourceType":"OperationOutcome"}';
+        FakeHttpTransport::$httpCode = 403;
+
+        $this->assertSame([], $this->module->searchOntology('test-cat', 'term', 20));
+    }
+
+    public function testAFallbackRefusalIsRecorded(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = [false, ['HTTP/1.1 401 Unauthorized', 'WWW-Authenticate: Bearer'], []];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('the server answered HTTP 401', $errors);
+    }
+
+    public function testARequestThatRunsOutOfTimeIsNotSentAgainOnTheFallback(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+
+        $this->assertFalse($module->httpGet('https://example.test/fhir/metadata', [], 'https://example.test/fhir'));
+        $this->assertFalse($module->httpPost('https://example.test/token', 'grant_type=client_credentials',
+            'application/x-www-form-urlencoded', [], 'https://example.test/token'));
+        $this->assertSame([], $module->streamRequests);
+    }
+
+    public function testWhenCurlCannotConnectTheFallbackIsStillTried(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 7;
+        $module->streamResponse = ['ok', ['HTTP/1.1 200 OK'], []];
+
+        $this->assertSame('ok', $module->httpGet('https://example.test/fhir/metadata', [], 'https://example.test/fhir'));
+        $this->assertCount(1, $module->streamRequests);
+    }
+
+    public function testARedirectChainThatStopsPartWayIsUnfinishedNotAFallbackRefusal(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 7;
+        FakeHttpTransport::$redirectCount = 1;
+        $module->streamResponse = ['', ['HTTP/1.1 302 Found', 'Location: https://down.test/fhir/metadata'], []];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertSame([], $module->streamRequests);
+        $this->assertStringContainsString('could not be followed to the end', $errors);
+    }
+
+    public function testATokenRequestIsAPostThatA303TurnsIntoAGet(): void
+    {
+        FakeHttpTransport::$response = 'ok';
+
+        $this->module->httpPost('https://example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded', [], 'https://example.test/token');
+
+        $this->assertTrue(FakeHttpTransport::$calls[0]['post']);
+        $this->assertNull(FakeHttpTransport::$calls[0]['custom_request'], 'a custom POST method would stay POST after a 303');
+    }
+
+    public function testNoLookupIsSentWithoutTheTokenItNeeds(): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+            'return-no-result' => true, 'no-result-label' => 'Nothing found', 'no-result-code' => 'NONE'])];
+        FakeHttpTransport::$response = false;
+
+        $this->assertSame([], $this->module->searchOntology('test-cat', 'term', 20), 'a failure, not "Nothing found"');
+
+        $this->assertCount(1, FakeHttpTransport::$calls);
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url'], 'only the token request');
+        $this->assertFalse($this->module->isCircuitOpen('test-cat'));
+        $this->assertEmpty(array_filter($this->module->systemSettings, fn ($v, $k) => strpos((string) $k, 'breaker') !== false && $v,
+            ARRAY_FILTER_USE_BOTH), 'not the FHIR server\'s failure');
+    }
+
+    public function testSettingsCheckErrorsShowAUrlsAmpersandsAsTheyAre(): void
+    {
+        FakeHttpTransport::$response = false;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => "https://auth.example.test/token?realm=a&x=o'b",
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $this->assertStringContainsString("https://auth.example.test/token?realm=a&x=o'b", $errors, 'a plain-text alert');
+    }
+
+    public function testEachRequestStartsWithoutTheLastOnesFailure(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 401;
+        $this->module->validateSettings($this->settingsForCheck());
+
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('redirected the request', $errors);
+        $this->assertStringNotContainsString('HTTP 401', $errors);
+    }
+
+    // --- review fixes ---
+
+    public function testWithClientCredentialsTheMetadataProbeGoesWithTheToken(): void
+    {
+        FakeHttpTransport::$response = json_encode(['access_token' => 'tok-1', 'expires_in' => 3600, 'resourceType' => 'CapabilityStatement']);
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $this->assertStringNotContainsString('Failed', $errors);
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url'], 'the token first');
+        $this->assertSame('http://ts.example.test/fhir/metadata', FakeHttpTransport::$calls[1]['url']);
+        $this->assertContains('Authorization: Bearer tok-1', FakeHttpTransport::$calls[1]['headers']);
+        $this->assertNotContains('Authorization: Basic ' . base64_encode('id:secret'), FakeHttpTransport::$calls[1]['headers'],
+            'the client secret only goes to the token endpoint');
+    }
+
+    public function testTheMetadataErrorStillComesFirst(): void
+    {
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 503;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret',
+        ]));
+
+        $metadataAt = strpos($errors, 'Ontology Id ont - Failed to get metadata');
+        $tokenAt = strpos($errors, 'Failed to get Authentication Token');
+        $this->assertNotFalse($metadataAt);
+        $this->assertNotFalse($tokenAt);
+        $this->assertLessThan($tokenAt, $metadataAt);
+    }
+
+    public function testTheLogLeavesOutTheQueryAUserTyped(): void
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'fhirlog');
+        $previous = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            FakeHttpTransport::$response = '{}';
+            FakeHttpTransport::$httpCode = 404;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            FakeHttpTransport::$httpCode = 0;
+            FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            FakeHttpTransport::$errno = 60;
+            $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir');
+            $logged = (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', $previous);
+            @unlink($log);
+        }
+        $this->assertSame(3, substr_count($logged, 'https://example.test/fhir/ValueSet/$expand'));
+        $this->assertStringNotContainsString('asthma', $logged);
+    }
+
+    public function testAMissingCaBundleIsNotBlamedOnTheServer(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 77;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $errors);
+        $this->assertStringNotContainsString('Skip TLS', $errors, 'turning checks off is not the fix');
+    }
+
+    private function captureLog(callable $run): string
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'fhirlog');
+        $previous = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            $run();
+            return (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', $previous);
+            @unlink($log);
+        }
+    }
+
+    public function testATokenEndpointsOauthErrorIsShownAndLogged(): void
+    {
+        FakeHttpTransport::$response = '{"error":"invalid_client","error_description":"Client <b>authentication</b> failed"}';
+        FakeHttpTransport::$httpCode = 401;
+        $settings = $this->settingsForCheck(['authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token',
+            'cc-client-id' => 'id', 'cc-client-secret' => 'secret']);
+
+        $errors = (string) $this->module->validateSettings($settings);
+        $this->assertStringContainsString("Failed to get Authentication Token for fhir server at 'https://auth.example.test/token' - the server"
+            . ' answered HTTP 401 (check the authentication settings): invalid_client - Client &lt;b&gt;authentication&lt;/b&gt; failed', $errors);
+
+        $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc',
+            'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
+        $logged = $this->captureLog(fn () => $this->module->searchOntology('test-cat', 'term', 20));
+        $this->assertStringContainsString('Failed to negotiate auth token : https://auth.example.test/token answered HTTP 401: "invalid_client - Client <b>authentication</b> failed"', $logged);
+    }
+
+    public function testWhenTheTokenFailsTheProbesRefusalIsNotASecondError(): void
+    {
+        FakeHttpTransport::$response = '{"error":"invalid_client"}';
+        FakeHttpTransport::$httpCode = 401;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc',
+            'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret']));
+
+        $this->assertStringContainsString('Failed to get Authentication Token', $errors);
+        $this->assertStringNotContainsString('Failed to get metadata', $errors);
+    }
+
+    public function testARedirectTargetsQueryIsNotLogged(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 301;
+        FakeHttpTransport::$redirectUrl = 'https://other.example.test/fhir/ValueSet/$expand?url=x&filter=asthma';
+
+        $logged = $this->captureLog(fn () => $this->module->httpGet('https://example.test/fhir/ValueSet/$expand?url=x&filter=asthma', [], 'https://example.test/fhir'));
+
+        $this->assertStringContainsString('"https://other.example.test/fhir/ValueSet/$expand"', $logged);
+        $this->assertStringNotContainsString('asthma', $logged);
+    }
+
+    public function testATimeoutIsNamedByTheSettingsCheck(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('Failed to get metadata for fhir server at \'http://ts.example.test/fhir\' - no answer within 10 seconds', $errors);
+    }
+
+    public function testACertificateFailureAfterARedirectNamesTheRedirect(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 60;
+        FakeHttpTransport::$redirectCount = 1;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertStringContainsString('the TLS certificate of the server it led to could not be verified', $errors);
+        $this->assertStringNotContainsString('Skip TLS', $errors);
+    }
+
+    public function testAProxyRefusalNamesTheProxy(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 407;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('the proxy refused the request (HTTP 407)', $errors);
+    }
+
+    public function testATimeoutDoesNotOutliveItsRequest(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+        $this->module->validateSettings($this->settingsForCheck());
+
+        FakeHttpTransport::$errno = 0;
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata';
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('redirected the request', $errors);
+        $this->assertStringNotContainsString('no answer within', $errors);
+    }
+
+    public function testATokenEndpointCannotForgeALogLine(): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
+        FakeHttpTransport::$response = '{"error":"x\\nForged: line"}';
+        FakeHttpTransport::$httpCode = 400;
+
+        $logged = $this->captureLog(fn () => $this->module->searchOntology('test-cat', 'term', 20));
+
+        $this->assertStringContainsString('answered HTTP 400: "x\\nForged: line"', $logged);
+        $this->assertStringNotContainsString("\nForged", $logged);
+    }
+
+    public function testAnOauthErrorOn400StillPointsAtTheAuthenticationSettings(): void
+    {
+        FakeHttpTransport::$response = '{"error":"unauthorized_client"}';
+        FakeHttpTransport::$httpCode = 400;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc', 'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret']));
+
+        $this->assertStringContainsString('answered HTTP 400 (check the authentication settings): unauthorized_client', $errors);
+    }
+
+    public function testAProxyRefusingAnHttpsConnectIsNamedAndNotRetriedOnTheFallback(): void
+    {
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = 56;
+        FakeHttpTransport::$connectCode = 407;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString('the proxy refused the request (HTTP 407)', $errors);
     }
 }

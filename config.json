@@ -192,6 +192,18 @@
           "type": "descriptive"
         },
         {
+          "key": "skip-tls-verify",
+          "tt_name": "skip_tls_verify",
+          "name": "Skip TLS certificate checks for this ontology's FHIR server and token endpoint",
+          "type": "checkbox"
+        },
+        {
+          "key": "skip-tls-verify-info",
+          "tt_name": "skip_tls_verify_info",
+          "name": "Off by default: the module checks the TLS certificate of this ontology's FHIR server and token endpoint, so nobody between REDCap and them can read the credentials or change the answers. If a certificate can't be verified (self-signed, from an internal certificate authority, expired, or for another host name), the request fails, and saving these settings says so. The better fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile). Tick this only if neither is possible; it applies to this ontology only.",
+          "type": "descriptive"
+        },
+        {
           "key": "valueset_info",
           "tt_name": "valueset_info",
           "name": "The valueset to use. A valueset can be defined as a url, or as a FHIR resource. This dialog can't preview the codes a valueset returns, so check it first by opening FHIR_API_URL/ValueSet/$expand?url=VALUESET_URL&filter=SEARCH_TEXT in a browser tab (see Previewing a ValueSet in the module README).",

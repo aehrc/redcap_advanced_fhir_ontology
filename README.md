@@ -56,9 +56,8 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   their real expiry rather than exactly at it.
 - ***Credential fields now masked in the configuration page*** - The OAuth2 Client Secret and Basic Auth User Password
   fields now render masked instead of in plain text. **This is display masking only** - it does not encrypt the value at
-  rest; the External Modules framework still stores these as plain text. The stored value does **not** migrate: after
-  upgrading, re-enter the client secret / password for each ontology category, or lookups will fail silently (an empty
-  result list with no error shown).
+  rest; the External Modules framework still stores these as plain text. The stored value is kept: nothing needs to be
+  re-entered after upgrading. (An earlier version of these notes said otherwise; it was wrong.)
 - ***Redirects are not followed unless an ontology allows them*** - Every URL the module builds is checked against
   the ontology's configured server before it is sent, but REDCap core's HTTP helpers follow redirects after that check,
   so a terminology server (or anything able to answer for it) could send requests to an address the check would have
@@ -66,12 +65,34 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   request, unless that ontology's `Follow HTTP redirects from this ontology's FHIR server and token endpoint` setting is ticked. Saving the
   module settings names the URL a server redirected to; at lookup time the PHP error log does. The better fix for a
   server that redirects (for example `http://` to `https://`) is to enter the URL it redirects to.
+- ***TLS certificates are now checked*** - Before, the module (like REDCap core) accepted any certificate: expired,
+  self-signed, or for another host, so anyone on the network path could receive the client secret and Bearer tokens
+  and answer lookups with codes of their choosing. Now each ontology's FHIR server and token endpoint must have a
+  certificate that verifies, on curl and on the `file_get_contents` fallback, unless that ontology's `Skip TLS
+  certificate checks for this ontology's FHIR server and token endpoint` setting is ticked. **Upgrade note:** an
+  ontology whose server has a self-signed or internal certificate stops returning results until you act. Saving the
+  module settings says when a certificate couldn't be verified; at lookup time the PHP error log does. The better
+  fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle
+  (`curl.cainfo` and `openssl.cafile` in `php.ini`); tick the setting only if neither is possible.
+- ***Refused requests are failures*** - Any HTTP status of 400 or above now fails the request (before, only 404, 407
+  and 5xx did, so a 401 passed the settings check and a refused lookup was read as an empty result, showing the
+  ontology's "No Results Found" entry). The settings check names the status.
+- ***No lookup without the token it needs*** - With `OAuth2 Client Credentials`, a lookup used to be sent without a token
+  when none could be obtained. Now it isn't sent. The settings check now gets the token first and sends it with its
+  `/metadata` request, as lookups do, so a server that protects `/metadata` passes.
+- ***A request that runs out of time isn't sent again*** - When curl gave up at the timeout, the module sent the same
+  request again through the `file_get_contents` fallback, doubling the wait. Now the fallback is only used when curl is
+  unavailable or the connection fails outright (refused, or a host name that doesn't resolve); a connection that times
+  out isn't tried again either. A redirect chain that stops part-way is reported as unfinished.
+- ***A token endpoint that answers 303 gets a GET*** - With redirects followed, a POST keeps its method and body across a
+  301 or 302 (and a 307 or 308), and becomes a GET after a 303, as HTTP defines.
+- ***Settings errors show URLs and names as they are*** - REDCap shows the settings check's errors as plain text, so a
+  `&` no longer reads `&amp;`.
 - ***More robust error handling*** - Responses that are not valid JSON, and expansions missing `code`, `display`, or
   `system`, are now handled explicitly instead of producing PHP warnings or storing a malformed code.
 
 **Deploying:** when upgrading, place the new version in its own version-numbered directory alongside the existing
-one rather than overwriting it, and re-enter any OAuth2 Client Secret / Basic Auth User Password values after
-switching to it (see credential masking above).
+one rather than overwriting it.
 
 ## Release History
 - ***0.1*** - Initial Release (Apr 26, 2022)
@@ -162,6 +183,11 @@ For each ontology the following settings are available.
     on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't
     possible. It applies to this ontology only. Redirects are never followed when PHP's curl extension is unavailable,
     since that fallback would send the credentials on to wherever the redirect points.
+  * ***Skip TLS certificate checks for this ontology's FHIR server and token endpoint*** - Off by default: the module
+    checks the TLS certificate of this ontology's FHIR server and token endpoint, and a request to a server whose
+    certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate
+    authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this
+    only if neither is possible. It applies to this ontology only.
   * ***ValueSet Type*** - What form the valueset field takes, this can either be `ValueSet URL` in which case the 
     ValueSet setting is the url of the valueset to use. Alternatively the type can be `ValueSet Resource (JSON)` in 
     which case the ValueSet setting should be a JSON representation of the ValueSet Resource. Using a ValueSet resource
@@ -465,15 +491,16 @@ changes that module received in a later security audit - this closes that gap.
   request that would fall outside that (for example, one built from a malformed or hostile setting) is refused
   rather than sent. See `FhirRequestPolicy::isWithinBase()` for exactly what this does and does not cover - it is
   not a general SSRF guard (no DNS resolution, and it doesn't see redirects this module's own curl calls may still
-  follow after this check passes, since `CURLOPT_FOLLOWLOCATION` is on).
+  follow after this check passes, since `CURLOPT_FOLLOWLOCATION` was on - since fixed: see "Redirects are not followed
+  unless an ontology allows them" above).
 - ***`FHIR request timeout (seconds)` now bounds the entire request, not just connecting*** - Confirmed by reading
   REDCap core's `Config/init_functions.php`: `http_get()`/`http_post()` only ever set curl's connect timeout, never
   its total-time timeout, so a server that accepted the connection and then stalled could still hold a web server
   process open indefinitely. This module now makes its own curl calls instead of delegating to those core helpers,
   deliberately kept close to their existing option sets, with `CURLOPT_TIMEOUT` added on top. The `file_get_contents`
   fallback used when curl is unavailable already had a true end-to-end limit and is unaffected.
-- ***Known limitation, not addressed here: TLS certificate verification is disabled on every outbound HTTPS
-  request*** (`CURLOPT_SSL_VERIFYPEER` is off in `curlGetWithTotalTimeout()`/`curlPostWithTotalTimeout()`). This is
+- ***Known limitation at the time (since fixed - see "TLS certificates are now checked" above): TLS certificate
+  verification was disabled on every outbound HTTPS request*** (`CURLOPT_SSL_VERIFYPEER` is off in `curlGetWithTotalTimeout()`/`curlPostWithTotalTimeout()`). This is
   inherited unchanged from REDCap core's own `http_get()`/`http_post()`, which this module's curl calls
   deliberately mirror - confirmed identical in `Config/init_functions.php`. A network-position attacker able to
   intercept the connection to a configured FHIR server or OAuth2 token endpoint can present any certificate and
