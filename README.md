@@ -88,6 +88,16 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   301 or 302 (and a 307 or 308), and becomes a GET after a 303, as HTTP defines.
 - ***Settings errors show URLs and names as they are*** - REDCap shows the settings check's errors as plain text, so a
   `&` no longer reads `&amp;`.
+- ***A token the server stops accepting is replaced*** - The OAuth2 access token is kept for the session until shortly
+  before it expires. If an ontology's server refuses it before then (HTTP 401: the token was revoked, or the server
+  rotated its signing key or restarted), the module now drops it, fetches a new one and sends the search once more,
+  instead of failing every search until the token expires. Only a token the server has accepted before is replaced:
+  one it has never accepted (wrong client, audience or scope) isn't fetched again on every search, and a 403 isn't
+  retried either.
+- ***A token endpoint that hangs opens the circuit breaker*** - A token request that runs out of time now counts as a
+  failure for that ontology's circuit breaker, as a server that doesn't answer does, and while the breaker is open no
+  token request is sent; a token refused at once still doesn't count. The `file_get_contents` fallback now keeps the
+  body of a refused answer, so the settings check shows the token endpoint's OAuth2 error on that path too.
 - ***More robust error handling*** - Responses that are not valid JSON, and expansions missing `code`, `display`, or
   `system`, are now handled explicitly instead of producing PHP warnings or storing a malformed code.
 

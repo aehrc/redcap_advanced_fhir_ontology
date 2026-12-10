@@ -1459,4 +1459,317 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
 
         $this->assertStringContainsString('the proxy refused the request (HTTP 407)', $errors);
     }
+
+    // --- a refused cached token, a hanging token endpoint, the fallback's refusals ---
+
+    private const VS_BODY = '{"resourceType":"ValueSet","expansion":{"contains":[{"code":"1","system":"http://s","display":"One"}]}}';
+
+    /**
+     * A client-credentials ontology, and $cached (if any) in the session as its token still within
+     * its expiry - one the server has accepted before, unless $accepted is false.
+     */
+    private function withClientCredentials(?string $cached, bool $accepted = true): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc',
+            'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
+        if ($cached !== null) {
+            $suffix = hash('sha256', "https://auth.example.test/token\0id\0secret");
+            $_SESSION['ADVFHIR_' . $suffix . '_TOKEN'] = $cached;
+            $_SESSION['ADVFHIR_' . $suffix . '_TOKEN_EXPIRES'] = time() + 600;
+            if ($accepted) {
+                $_SESSION['ADVFHIR_' . $suffix . '_TOKEN_ACCEPTED'] = $cached;
+            }
+        }
+    }
+
+    private function cachedToken(): ?string
+    {
+        return $_SESSION['ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN'] ?? null;
+    }
+
+    /** @return list<string> each request as "METHOD bearer-token-or-dash" */
+    private function requestsSent(): array
+    {
+        return array_map(static function (array $call): string {
+            $bearer = '-';
+            foreach ($call['headers'] as $header) {
+                if (str_starts_with($header, 'Authorization: Bearer ')) {
+                    $bearer = substr($header, 22);
+                }
+            }
+            return $call['method'] . ' ' . $bearer;
+        }, FakeHttpTransport::$calls);
+    }
+
+    public function testARefusedCachedTokenIsReplacedAndTheSearchSentOnceMore(): void
+    {
+        $this->withClientCredentials('old');
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new","expires_in":3600}', 200], [self::VS_BODY, 200]];
+
+        $results = $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['1' => 'One'], $results);
+        $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
+        $this->assertSame('new', $this->cachedToken());
+    }
+
+    public function testAFreshTokenThatIsRefusedIsNotRetried(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['POST -', 'GET new'], $this->requestsSent());
+    }
+
+    public function testAnEarlierCachedTokenDoesNotMakeALaterFreshOneRetry(): void
+    {
+        $this->withClientCredentials('old');
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $_SESSION['ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN_EXPIRES'] = time() - 1;
+        FakeHttpTransport::$calls = [];
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+        $this->module->searchOntology('test-cat', 'two', 20);
+
+        $this->assertSame(['POST -', 'GET new'], $this->requestsSent());
+    }
+
+    public function testA403IsNotRetriedAndKeepsTheCachedToken(): void
+    {
+        $this->withClientCredentials('old');
+        FakeHttpTransport::$queue = [['{}', 403]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['GET old'], $this->requestsSent());
+        $this->assertSame('old', $this->cachedToken());
+    }
+
+    public function testNoSecondSearchWhenTheNewTokenCannotBeFetched(): void
+    {
+        $this->withClientCredentials('old');
+        FakeHttpTransport::$queue = [['{}', 401], ['{"error":"invalid_client"}', 401]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['GET old', 'POST -'], $this->requestsSent());
+        $this->assertNull($this->cachedToken());
+    }
+
+    public function testASearchSendsAtMostTwoRequests(): void
+    {
+        $this->withClientCredentials('old');
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], ['{}', 401], ['{"access_token":"newer"}', 200]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
+    }
+
+    public function testASuccessfulRetryClearsTheBreakersCount(): void
+    {
+        $this->withClientCredentials('old');
+        $this->module->systemSettings['fhir_breaker_failures_test-cat'] = 2;
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], [self::VS_BODY, 200]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(0, (int) $this->module->systemSettings['fhir_breaker_failures_test-cat']);
+    }
+
+    public function testATokenEndpointThatHangsCountsForTheBreaker(): void
+    {
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir-timeout'] = 1;
+        FakeHttpTransport::$httpCode = 0;
+        FakeHttpTransport::$errno = CURLE_OPERATION_TIMEDOUT;
+        FakeHttpTransport::$delay = 0.85;
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures_test-cat']);
+        $this->assertSame(['POST -'], $this->requestsSent());
+    }
+
+    public function testATokenRefusedAtOnceIsNotCountedForTheBreaker(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"error":"invalid_client"}', 401]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(0, (int) ($this->module->systemSettings['fhir_breaker_failures_test-cat'] ?? 0));
+    }
+
+    public function testAnOpenBreakerSendsNoTokenRequest(): void
+    {
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir_breaker_open_until_test-cat'] = time() + 60;
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame([], $this->requestsSent());
+    }
+
+    public function testTheFallbackKeepsARefusalsBodyForTheSettingsCheck(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = ['{"error":"invalid_client","error_description":"Bad secret"}', ['HTTP/1.1 401 Unauthorized'], []];
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc',
+            'cc-token-endpoint' => 'https://auth.example.test/token', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret']));
+
+        $this->assertTrue($module->streamRequests[0]['context']['http']['ignore_errors']);
+        $this->assertStringContainsString('answered HTTP 401 (check the authentication settings): invalid_client - Bad secret', $errors);
+    }
+
+    public function testTheFallbackNeverReturnsARefusalsBodyAsAResult(): void
+    {
+        $module = $this->moduleWithFakeFallback();
+        FakeHttpTransport::$httpCode = 0;
+        $module->streamResponse = ['<html>Service Unavailable</html>', ['HTTP/1.1 503 Service Unavailable'], []];
+
+        $this->assertFalse($module->httpGet('https://example.test/fhir/metadata', ['User-Agent: Redcap'], 'https://example.test/fhir'));
+        $this->assertFalse($module->httpPost('https://example.test/fhir/ValueSet/$expand', '{}', 'application/json', ['User-Agent: Redcap'], 'https://example.test/fhir'));
+    }
+
+    public function testAnEmptyTokenEndpointIsNamedAndNothingIsSentToIt(): void
+    {
+        FakeHttpTransport::$response = '{}';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc', 'cc-token-endpoint' => '']));
+
+        $this->assertStringContainsString('Ontology Id ont - The OAuth2 token endpoint is empty', $errors);
+        $this->assertNotContains('POST -', $this->requestsSent());
+    }
+
+    public function testATokenTheServerHasNeverAcceptedIsNotRetried(): void
+    {
+        $this->withClientCredentials('old', false);
+        FakeHttpTransport::$queue = [['{}', 401]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(['GET old'], $this->requestsSent());
+    }
+
+    public function testAServerThatRefusesEveryTokenCostsOneRequestPerSearch(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        FakeHttpTransport::$calls = [];
+        FakeHttpTransport::$queue = [['{}', 401]];
+        $this->module->searchOntology('test-cat', 'two', 20);
+
+        $this->assertSame(['GET new'], $this->requestsSent());
+    }
+
+    public function testATokenThatWorkedIsReplacedWhenItIsLaterRefused(): void
+    {
+        $this->withClientCredentials('old', false);
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        FakeHttpTransport::$calls = [];
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], [self::VS_BODY, 200]];
+        $this->assertSame(['1' => 'One'], $this->module->searchOntology('test-cat', 'one', 20));
+
+        $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
+    }
+
+    public function testBothSearchRequestsOfARetryCountForTheBreaker(): void
+    {
+        $this->withClientCredentials('old');
+        $this->module->systemSettings['fhir-timeout'] = 1;
+        FakeHttpTransport::$delay = 0.45;
+        FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], ['{}', 500]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures_test-cat']);
+    }
+
+    public function testASlowTokenRequestIsNotChargedToAFastRefusal(): void
+    {
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir-timeout'] = 1;
+        FakeHttpTransport::$delay = 0.5;
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 400]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(0, (int) ($this->module->systemSettings['fhir_breaker_failures_test-cat'] ?? 0));
+    }
+
+    public function testATokenWhoseSearchFailedForAnotherReasonIsNotMarkedAccepted(): void
+    {
+        $accepted = 'ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN_ACCEPTED';
+        foreach ([[false, 0, 28], ['{}', 503, 0]] as [$body, $code, $errno]) {
+            $this->clearSession();
+            FakeHttpTransport::reset();
+            $this->withClientCredentials(null);
+            FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], [$body, $code]];
+            FakeHttpTransport::$errno = $errno;
+            $this->module->searchOntology('test-cat', 'one', 20);
+
+            $this->assertArrayNotHasKey($accepted, $_SESSION, "HTTP $code / errno $errno");
+        }
+
+        $this->clearSession();
+        FakeHttpTransport::reset();
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 404]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+        $this->assertSame('new', $_SESSION[$accepted] ?? null);
+    }
+
+    public function testASearchWithoutATokenMarksNoTokenAccepted(): void
+    {
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 401]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->module->subSettings['site-category-list'] = [$this->category()];
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertArrayNotHasKey('ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN_ACCEPTED', $_SESSION);
+    }
+
+    public function testATokenEndpointWithSpacesAroundItIsUsedTrimmed(): void
+    {
+        FakeHttpTransport::$response = '{"access_token":"t"}';
+        $this->module->validateSettings($this->settingsForCheck(['authentication-type' => 'cc',
+            'cc-token-endpoint' => ' https://auth.example.test/token ', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret']));
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url']);
+
+        FakeHttpTransport::reset();
+        $this->module->subSettings['site-category-list'] = [$this->category(['authentication-type' => 'cc',
+            'cc-token-endpoint' => ' https://auth.example.test/token ', 'cc-client-id' => 'id', 'cc-client-secret' => 'secret'])];
+        FakeHttpTransport::$response = '{"access_token":"t"}';
+        $this->module->searchOntology('test-cat', 'one', 20);
+        $this->assertSame('https://auth.example.test/token', FakeHttpTransport::$calls[0]['url']);
+    }
+
+    public function testASearchWithoutAuthenticationLeavesTheSessionAlone(): void
+    {
+        $this->module->subSettings['site-category-list'] = [$this->category()];
+        FakeHttpTransport::$queue = [[self::VS_BODY, 200]];
+
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame([], $_SESSION);
+    }
+
+    /** (a method, so Psalm doesn't take $_SESSION as empty after the module has written to it) */
+    private function clearSession(): void
+    {
+        $_SESSION = [];
+    }
 }

@@ -49,6 +49,9 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
     /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
     private bool $lastTlsFailure = false;
 
+    /** Whether the latest getClientCredentialsToken()'s token came from the session cache. */
+    private bool $lastTokenFromCache = false;
+
     /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
     private bool $lastCaBundleFailure = false;
 
@@ -203,8 +206,10 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 $skipTls = FhirRequestPolicy::isTicked($skipTlsFlags[$key] ?? null);
                 $metadataHeaders = $headers;
                 $tokenErrors = '';
-                if ($authType === 'cc') {
-                    $authEndpoint = $authEndpoints[$key];
+                if ($authType === 'cc' && trim((string) ($authEndpoints[$key] ?? '')) === '') {
+                    $tokenErrors .= "Ontology Id " . $this->forDialog($id) . " - The OAuth2 token endpoint is empty: enter the URL client credentials are exchanged at for a token\n";
+                } elseif ($authType === 'cc') {
+                    $authEndpoint = trim((string) $authEndpoints[$key]);
                     $clientId = $clientIds[$key];
                     $clientSecret = $clientSecrets[$key];
 
@@ -408,22 +413,8 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             $followRedirects = FhirRequestPolicy::isTicked($thisCategory['follow-redirects'] ?? null);
             // (checks the certificate unless this ontology's "Skip TLS certificate checks" is ticked)
             $skipTls = FhirRequestPolicy::isTicked($thisCategory['skip-tls-verify'] ?? null);
-            $tokenFailed = false;
-            if ('cc' === $fhirAuthType){
-                $tokenEndpoint = $thisCategory['cc-token-endpoint'];
-                $clientId = $thisCategory['cc-client-id'];
-                $clientSecret = $thisCategory['cc-client-secret'];
-
-                $authToken = $this->getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret, $followRedirects, $skipTls);
-                if ($authToken !== false) {
-                    $headers[] = 'Authorization: Bearer ' . $authToken;
-                }
-                else {
-                    // (no lookup without the token it needs: it would only be refused)
-                    $tokenFailed = true;
-                }
-            }
-            elseif ('basic' === $fhirAuthType){
+            // (a client-credentials token is added by sendWithAuth(), after the breaker check)
+            if ('basic' === $fhirAuthType){
                 $userId = $thisCategory['basic-user-id'];
                 $userPassword = $thisCategory['basic-user-password'];
                 $headers[] = 'Authorization: Basic ' . base64_encode($userId . ':' . $userPassword);
@@ -445,18 +436,13 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
 
             $fhirFailed = false;
             $json = false;
-            if ($tokenFailed) {
-                // (not the FHIR server's failure, so not counted by the breaker)
-                $fhirFailed = true;
-            }
-            elseif ($this->isCircuitOpen($category)) {
-                // This category's server has failed repeatedly - fail fast rather
-                // than tying up a web server process on a request we already
-                // expect to time out.
+            if ($this->isCircuitOpen($category)) {
+                // This category's server (or its token endpoint) has failed repeatedly -
+                // fail fast rather than tying up a web server process on a request we
+                // already expect to time out, and send no token request either.
                 $fhirFailed = true;
             }
             else {
-                $startedAt = microtime(true);
                 if ('url' === $valueSetType) {
 
                     //  Base URL + “/ValueSet/$expand?identifier=VS_ID&filter=SEARCH_TERM”
@@ -470,7 +456,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     }
                     $url = $fhirServerUrl . "/ValueSet/\$expand?" . http_build_query($expandParams);
 
-                    $json = $this->httpGet($url, $headers, $fhirServerUrl, $followRedirects, $skipTls);
+                    $send = fn (array $sendHeaders) => $this->httpGet($url, $sendHeaders, $fhirServerUrl, $followRedirects, $skipTls);
                 }
                 else {
                     // valueset is json
@@ -501,14 +487,13 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     $postData = json_encode($postData, JSON_UNESCAPED_SLASHES);
 
                     $url = $fhirServerUrl . '/ValueSet/$expand';
-                    $json = $this->httpPost($url, $postData, $contentType, $headers, $fhirServerUrl, $followRedirects, $skipTls);
+                    $send = fn (array $sendHeaders) => $this->httpPost($url, $postData, $contentType, $sendHeaders, $fhirServerUrl, $followRedirects, $skipTls);
                 }
-                if ($json === false) {
+                // (null: no token, so nothing was sent - no lookup without the token it needs)
+                $json = $this->sendWithAuth($category, $thisCategory, $headers, $send, $followRedirects, $skipTls);
+                if (!is_string($json)) {
+                    $json = false;
                     $fhirFailed = true;
-                    $this->recordFhirFailureIfSlow($category, microtime(true) - $startedAt);
-                }
-                else {
-                    $this->recordFhirSuccess($category);
                 }
             }
 
@@ -961,24 +946,28 @@ EOD;
 
     /**
      * The file_get_contents fallback: never follows a redirect (follow_location 0, set by the
-     * caller), checks the certificate unless skipped, and records a refusal (400 or above) or a
-     * certificate failure.
+     * caller), checks the certificate unless skipped, and records a refusal (400 or above) with the
+     * start of its body, as curl's does, or a certificate failure.
      *
      * @param array<string, mixed> $httpOptions
      * @return array{0: string|false, 1: list<string>} the body (false on failure) and the response's header lines
      */
     private function fallbackRequest(string $fullUrl, array $httpOptions, bool $skipTls): array
     {
+        // (ignore_errors: a refusal's body comes back too, for its OAuth2 error)
         [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, [
-            'http' => $httpOptions,
+            'http' => $httpOptions + ['ignore_errors' => true],
             'ssl' => ['verify_peer' => !$skipTls, 'verify_peer_name' => !$skipTls],
         ]);
+        $status = FhirRequestPolicy::responseStatus($responseHeaders);
+        if ($status !== null && $status >= 400) {
+            $this->lastHttpStatus = $status;
+            $this->lastErrorBody = is_string($content) ? substr($content, 0, 2000) : null;
+            error_log('AdvancedFhirOntologyExternalModule: ' . $this->requestForLogging($fullUrl) . ' answered HTTP ' . $status);
+            return [false, $responseHeaders];
+        }
         if ($content === false) {
-            $status = FhirRequestPolicy::responseStatus($responseHeaders);
-            if ($status !== null && $status >= 400) {
-                $this->lastHttpStatus = $status;
-                error_log('AdvancedFhirOntologyExternalModule: ' . $this->requestForLogging($fullUrl) . ' answered HTTP ' . $status);
-            } elseif (FhirRequestPolicy::isCertificateWarning($warnings)) {
+            if (FhirRequestPolicy::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('AdvancedFhirOntologyExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
                     . ' could not be verified - see the ontology\'s "' . self::SKIP_TLS_SETTING_NAME . '"');
@@ -1303,8 +1292,93 @@ EOD;
         return $this->curlResult($fullUrl, $response, $info, $followRedirects, curl_errno($curl));
     }
 
+    /**
+     * Sends $category's lookup with its client-credentials token (if it uses one), and counts the
+     * outcome for its circuit breaker (a success, or a failure after close to the timeout - the
+     * lookup requests' time, a retry's included, not a token request's: a slow one that succeeded
+     * isn't charged to a fast refusal). A token request that fails slowly counts on its own: a hanging token endpoint holds up every lookup as a hanging server does.
+     * When the server answers 401 to a token from the session cache that it has accepted before -
+     * revoked, or signed with a key it has rotated out - the token is dropped and the request sent
+     * once more with a new one. A token it has never accepted isn't retried (a server that
+     * refuses every token would otherwise cost a token request on every lookup), nor is a 403.
+     *
+     * @param array<string, mixed> $thisCategory
+     * @param list<string> $headers the request's headers, without the token
+     * @param callable(list<string>): (string|false) $send sends the request with these headers
+     * @return string|false|null the body, false if the request failed, or null if no token
+     *     could be obtained (nothing was sent)
+     */
+    private function sendWithAuth(string $category, array $thisCategory, array $headers, callable $send, bool $followRedirects, bool $skipTls)
+    {
+        $cc = 'cc' === ($thisCategory['authentication-type'] ?? null);
+        $endpoint = trim((string) ($thisCategory['cc-token-endpoint'] ?? ''));
+        $clientId = $thisCategory['cc-client-id'] ?? '';
+        $clientSecret = $thisCategory['cc-client-secret'] ?? '';
+        $fetchToken = function () use ($category, $endpoint, $clientId, $clientSecret, $followRedirects, $skipTls) {
+            $fetchStartedAt = microtime(true);
+            $token = $this->getClientCredentialsToken($category, $endpoint, $clientId, $clientSecret, $followRedirects, $skipTls);
+            if ($token === false) {
+                $this->recordFhirFailureIfSlow($category, microtime(true) - $fetchStartedAt);
+            }
+            return $token;
+        };
+        $token = $cc ? $fetchToken() : null;
+        if ($token === false) {
+            return null;
+        }
+        [, , $acceptedKey] = self::tokenCacheKeys($endpoint, $clientId, $clientSecret);
+        $startedAt = microtime(true);
+        $result = $send($token !== null ? array_merge($headers, ['Authorization: Bearer ' . $token]) : $headers);
+        $elapsed = microtime(true) - $startedAt;
+        if ($result === false && $token !== null && $this->lastHttpStatus === 401 && $this->lastTokenFromCache
+            && ($_SESSION[$acceptedKey] ?? null) === $token) {
+            error_log('AdvancedFhirOntologyExternalModule: the server for ontology ' . json_encode($category, JSON_INVALID_UTF8_SUBSTITUTE)
+                . ' refused the cached access token - fetching a new one');
+            $this->forgetClientCredentialsToken($endpoint, $clientId, $clientSecret);
+            $token = $fetchToken();
+            if ($token === false) {
+                return null;
+            }
+            $startedAt = microtime(true);
+            $result = $send(array_merge($headers, ['Authorization: Bearer ' . $token]));
+            $elapsed += microtime(true) - $startedAt;
+        }
+        if ($token !== null && FhirRequestPolicy::tokenWasAccepted($result, $this->lastHttpStatus)) {
+            // (the server took this token: a later 401 to it means it was revoked)
+            $_SESSION[$acceptedKey] = $token;
+        }
+        if ($result === false) {
+            $this->recordFhirFailureIfSlow($category, $elapsed);
+        } else {
+            $this->recordFhirSuccess($category);
+        }
+        return $result;
+    }
+
+    /**
+     * The session keys a client-credentials token is cached under. Keyed by the endpoint, client
+     * ID, AND client secret (see getClientCredentialsToken()).
+     *
+     * @return array{0: string, 1: string, 2: string} the token's key, its expiry's, and the key of
+     *     the token the server last accepted
+     */
+    private static function tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret): array
+    {
+        $cacheKeySuffix = hash('sha256', $tokenEndpoint . "\0" . $clientId . "\0" . $clientSecret);
+        return ['ADVFHIR_' . $cacheKeySuffix . '_TOKEN', 'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_EXPIRES',
+            'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_ACCEPTED'];
+    }
+
+    /** Drops a cached client-credentials token, so the next lookup fetches a new one. */
+    private function forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret): void
+    {
+        [$tokenKey, $expireKey, $acceptedKey] = self::tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret);
+        unset($_SESSION[$expireKey], $_SESSION[$tokenKey], $_SESSION[$acceptedKey]);
+    }
+
     public function getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret, $followRedirects = false, $skipTls = false)
     {
+        $this->lastTokenFromCache = false;
         $now = time();
         // Keyed by the endpoint, client ID, AND client secret (not just the
         // endpoint) - two categories can share a token endpoint while
@@ -1323,9 +1397,7 @@ EOD;
         // NUL byte) can't produce a key that collides with a differently-built
         // one - the null-byte separators below only disambiguate ordinary
         // component boundaries, not this edge case.
-        $cacheKeySuffix = hash('sha256', $tokenEndpoint . "\0" . $clientId . "\0" . $clientSecret);
-        $expireKey = 'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_EXPIRES';
-        $tokenKey = 'ADVFHIR_' . $cacheKeySuffix . '_TOKEN';
+        [$tokenKey, $expireKey] = self::tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret);
         if (array_key_exists($expireKey, $_SESSION) &&
             array_key_exists($tokenKey, $_SESSION)) {
             $expire = $_SESSION[$expireKey];
@@ -1334,6 +1406,7 @@ EOD;
                 // check came in is fetched again)
                 $cached = FhirRequestPolicy::bearerToken($_SESSION[$tokenKey]);
                 if ($cached !== null) {
+                    $this->lastTokenFromCache = true;
                     return $cached;
                 }
             }
@@ -1389,8 +1462,7 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            unset($_SESSION[$expireKey]);
-            unset($_SESSION[$tokenKey]);
+            $this->forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret);
             return false;
         }
         return $_SESSION[$tokenKey];
