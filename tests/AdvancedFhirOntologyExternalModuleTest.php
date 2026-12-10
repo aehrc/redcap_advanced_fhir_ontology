@@ -1711,7 +1711,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
     {
         $accepted = 'ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN_ACCEPTED';
         foreach ([[false, 0, 28], ['{}', 503, 0]] as [$body, $code, $errno]) {
-            $_SESSION = [];
+            $this->clearSession();
             FakeHttpTransport::reset();
             $this->withClientCredentials(null);
             FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], [$body, $code]];
@@ -1721,12 +1721,12 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
             $this->assertArrayNotHasKey($accepted, $_SESSION, "HTTP $code / errno $errno");
         }
 
-        $_SESSION = [];
+        $this->clearSession();
         FakeHttpTransport::reset();
         $this->withClientCredentials(null);
         FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 404]];
         $this->module->searchOntology('test-cat', 'one', 20);
-        $this->assertSame('new', $_SESSION[$accepted]);
+        $this->assertSame('new', $_SESSION[$accepted] ?? null);
     }
 
     public function testASearchWithoutATokenMarksNoTokenAccepted(): void
@@ -1765,5 +1765,11 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->module->searchOntology('test-cat', 'one', 20);
 
         $this->assertSame([], $_SESSION);
+    }
+
+    /** (a method, so Psalm doesn't take $_SESSION as empty after the module has written to it) */
+    private function clearSession(): void
+    {
+        $_SESSION = [];
     }
 }
