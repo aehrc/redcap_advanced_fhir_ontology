@@ -1295,8 +1295,8 @@ EOD;
     /**
      * Sends $category's lookup with its client-credentials token (if it uses one), and counts the
      * outcome for its circuit breaker (a success, or a failure after close to the timeout - the
-     * whole lookup's time, a retry and its token requests included). A token request that fails
-     * slowly counts too: a hanging token endpoint holds up every lookup as a hanging server does.
+     * lookup requests' time, a retry's included, not a token request's: a slow one that succeeded
+     * isn't charged to a fast refusal). A token request that fails slowly counts on its own: a hanging token endpoint holds up every lookup as a hanging server does.
      * When the server answers 401 to a token from the session cache that it has accepted before -
      * revoked, or signed with a key it has rotated out - the token is dropped and the request sent
      * once more with a new one. A token it has never accepted isn't retried (a server that
@@ -1310,7 +1310,6 @@ EOD;
      */
     private function sendWithAuth(string $category, array $thisCategory, array $headers, callable $send, bool $followRedirects, bool $skipTls)
     {
-        $startedAt = microtime(true);
         $cc = 'cc' === ($thisCategory['authentication-type'] ?? null);
         $endpoint = trim((string) ($thisCategory['cc-token-endpoint'] ?? ''));
         $clientId = $thisCategory['cc-client-id'] ?? '';
@@ -1328,24 +1327,28 @@ EOD;
             return null;
         }
         [, , $acceptedKey] = self::tokenCacheKeys($endpoint, $clientId, $clientSecret);
+        $startedAt = microtime(true);
         $result = $send($token !== null ? array_merge($headers, ['Authorization: Bearer ' . $token]) : $headers);
+        $elapsed = microtime(true) - $startedAt;
         if ($result === false && $token !== null && $this->lastHttpStatus === 401 && $this->lastTokenFromCache
             && ($_SESSION[$acceptedKey] ?? null) === $token) {
             error_log('AdvancedFhirOntologyExternalModule: the server for ontology ' . json_encode($category, JSON_INVALID_UTF8_SUBSTITUTE)
                 . ' refused the cached access token - fetching a new one');
-            $this->forgetClientCredentialsToken($endpoint, $clientId, $clientSecret, (string) $token);
+            $this->forgetClientCredentialsToken($endpoint, $clientId, $clientSecret);
             $token = $fetchToken();
             if ($token === false) {
                 return null;
             }
+            $startedAt = microtime(true);
             $result = $send(array_merge($headers, ['Authorization: Bearer ' . $token]));
+            $elapsed += microtime(true) - $startedAt;
         }
-        if ($token !== null && ($result !== false || $this->lastHttpStatus !== 401)) {
+        if ($token !== null && FhirRequestPolicy::tokenWasAccepted($result, $this->lastHttpStatus)) {
             // (the server took this token: a later 401 to it means it was revoked)
             $_SESSION[$acceptedKey] = $token;
         }
         if ($result === false) {
-            $this->recordFhirFailureIfSlow($category, microtime(true) - $startedAt);
+            $this->recordFhirFailureIfSlow($category, $elapsed);
         } else {
             $this->recordFhirSuccess($category);
         }
@@ -1366,17 +1369,10 @@ EOD;
             'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_ACCEPTED'];
     }
 
-    /**
-     * Drops a cached client-credentials token, so the next lookup fetches a new one - only if it
-     * is still $refused (another request in the session may have stored a new one since), or
-     * whatever is cached if $refused is null.
-     */
-    private function forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret, ?string $refused): void
+    /** Drops a cached client-credentials token, so the next lookup fetches a new one. */
+    private function forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret): void
     {
         [$tokenKey, $expireKey, $acceptedKey] = self::tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret);
-        if ($refused !== null && ($_SESSION[$tokenKey] ?? null) !== $refused) {
-            return;
-        }
         unset($_SESSION[$expireKey], $_SESSION[$tokenKey], $_SESSION[$acceptedKey]);
     }
 
@@ -1466,7 +1462,7 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            $this->forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret, null);
+            $this->forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret);
             return false;
         }
         return $_SESSION[$tokenKey];

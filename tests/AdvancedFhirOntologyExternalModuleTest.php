@@ -1683,11 +1683,11 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->assertSame(['GET old', 'POST -', 'GET new'], $this->requestsSent());
     }
 
-    public function testTheWholeSearchWithItsRetryCountsForTheBreaker(): void
+    public function testBothSearchRequestsOfARetryCountForTheBreaker(): void
     {
         $this->withClientCredentials('old');
         $this->module->systemSettings['fhir-timeout'] = 1;
-        FakeHttpTransport::$delay = 0.3;
+        FakeHttpTransport::$delay = 0.45;
         FakeHttpTransport::$queue = [['{}', 401], ['{"access_token":"new"}', 200], ['{}', 500]];
 
         $this->module->searchOntology('test-cat', 'one', 20);
@@ -1695,17 +1695,38 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->assertSame(1, (int) $this->module->systemSettings['fhir_breaker_failures_test-cat']);
     }
 
-    public function testATokenAnotherRequestHasStoredSinceIsNotForgotten(): void
+    public function testASlowTokenRequestIsNotChargedToAFastRefusal(): void
     {
-        $key = 'ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN';
-        $_SESSION[$key] = 'newer';
-        $forget = fn (string $refused) => \Closure::bind(fn () => $this->forgetClientCredentialsToken('https://auth.example.test/token', 'id', 'secret', $refused),
-            $this->module, AdvancedFhirOntologyExternalModule::class)();
+        $this->withClientCredentials(null);
+        $this->module->systemSettings['fhir-timeout'] = 1;
+        FakeHttpTransport::$delay = 0.5;
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 400]];
 
-        $forget('old');
-        $this->assertSame('newer', $_SESSION[$key]);
-        $forget('newer');
-        $this->assertArrayNotHasKey($key, $_SESSION);
+        $this->module->searchOntology('test-cat', 'one', 20);
+
+        $this->assertSame(0, (int) ($this->module->systemSettings['fhir_breaker_failures_test-cat'] ?? 0));
+    }
+
+    public function testATokenWhoseSearchFailedForAnotherReasonIsNotMarkedAccepted(): void
+    {
+        $accepted = 'ADVFHIR_' . hash('sha256', "https://auth.example.test/token\0id\0secret") . '_TOKEN_ACCEPTED';
+        foreach ([[false, 0, 28], ['{}', 503, 0]] as [$body, $code, $errno]) {
+            $_SESSION = [];
+            FakeHttpTransport::reset();
+            $this->withClientCredentials(null);
+            FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], [$body, $code]];
+            FakeHttpTransport::$errno = $errno;
+            $this->module->searchOntology('test-cat', 'one', 20);
+
+            $this->assertArrayNotHasKey($accepted, $_SESSION, "HTTP $code / errno $errno");
+        }
+
+        $_SESSION = [];
+        FakeHttpTransport::reset();
+        $this->withClientCredentials(null);
+        FakeHttpTransport::$queue = [['{"access_token":"new"}', 200], ['{}', 404]];
+        $this->module->searchOntology('test-cat', 'one', 20);
+        $this->assertSame('new', $_SESSION[$accepted]);
     }
 
     public function testASearchWithoutATokenMarksNoTokenAccepted(): void
