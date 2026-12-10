@@ -84,6 +84,29 @@ class FhirRequestPolicy
     }
 
     /**
+     * Whether a checkbox setting is ticked. The EM config dialog saves a checkbox as a JSON
+     * boolean; never saved is null. Strict, so a stray string such as "false" isn't ticked.
+     *
+     * @param mixed $value
+     */
+    public static function isTicked($value): bool
+    {
+        return $value === true || $value === 1 || $value === '1' || $value === 'true';
+    }
+
+    /**
+     * Whether an HTTP status is a redirect: any 3xx but 304 Not Modified, which sends you nowhere.
+     * (libcurl follows a Location on any of them, 300 Multiple Choices included.)
+     *
+     * @param mixed $status
+     */
+    public static function isRedirectStatus($status): bool
+    {
+        $status = (int) $status;
+        return $status >= 300 && $status <= 399 && $status !== 304;
+    }
+
+    /**
      * Whether a stream-wrapper response (its $http_response_header lines) is a redirect - which
      * the file_get_contents fallback doesn't follow, since the Authorization header would go with it.
      *
@@ -91,7 +114,26 @@ class FhirRequestPolicy
      */
     public static function isRedirectResponse(array $responseHeaders): bool
     {
-        return isset($responseHeaders[0]) && preg_match('#^HTTP/\S+\s+3\d\d\b#', (string) $responseHeaders[0]) === 1;
+        return isset($responseHeaders[0])
+            && preg_match('#^HTTP/\S+\s+(\d{3})\b#', (string) $responseHeaders[0], $m) === 1
+            && self::isRedirectStatus($m[1]);
+    }
+
+    /**
+     * Where a stream-wrapper response's redirect points: its Location header (the last, if there
+     * are several), or null if it has none.
+     *
+     * @param array<int, string> $responseHeaders
+     */
+    public static function redirectLocation(array $responseHeaders): ?string
+    {
+        $location = null;
+        foreach ($responseHeaders as $line) {
+            if (preg_match('/^Location:\s*(.*?)\s*$/i', (string) $line, $m) === 1 && $m[1] !== '') {
+                $location = $m[1];
+            }
+        }
+        return $location;
     }
 
     /**
@@ -137,11 +179,12 @@ class FhirRequestPolicy
      * This is NOT a general SSRF guard. It performs no DNS resolution, so a
      * configured host that resolves (now or later) to a link-local or private
      * address passes unchanged. It also does not see what happens after the
-     * request leaves this check: REDCap core's http_get()/http_post() follow
-     * HTTP redirects, so a terminology server that replies
-     * 302 -> http://169.254.169.254/latest/meta-data/ is followed there
-     * regardless of what this method decided. Redirect-following and DNS
-     * rebinding are both outside what this check covers.
+     * request leaves this check. The module refuses HTTP redirects by default,
+     * so a terminology server that replies
+     * 302 -> http://169.254.169.254/latest/meta-data/ is not followed there; but
+     * an admin who ticks an ontology's "Follow HTTP redirects" setting turns that
+     * back on for its server, and then the redirect target is not checked here.
+     * DNS rebinding is also outside what this check covers.
      */
     public static function isWithinBase($url, $baseUri)
     {
