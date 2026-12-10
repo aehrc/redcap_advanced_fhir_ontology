@@ -56,9 +56,8 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   their real expiry rather than exactly at it.
 - ***Credential fields now masked in the configuration page*** - The OAuth2 Client Secret and Basic Auth User Password
   fields now render masked instead of in plain text. **This is display masking only** - it does not encrypt the value at
-  rest; the External Modules framework still stores these as plain text. The stored value does **not** migrate: after
-  upgrading, re-enter the client secret / password for each ontology category, or lookups will fail silently (an empty
-  result list with no error shown).
+  rest; the External Modules framework still stores these as plain text. The stored value is kept: nothing needs to be
+  re-entered after upgrading. (An earlier version of these notes said otherwise; it was wrong.)
 - ***Redirects are not followed unless an ontology allows them*** - Every URL the module builds is checked against
   the ontology's configured server before it is sent, but REDCap core's HTTP helpers follow redirects after that check,
   so a terminology server (or anything able to answer for it) could send requests to an address the check would have
@@ -66,12 +65,32 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   request, unless that ontology's `Follow HTTP redirects from this ontology's FHIR server and token endpoint` setting is ticked. Saving the
   module settings names the URL a server redirected to; at lookup time the PHP error log does. The better fix for a
   server that redirects (for example `http://` to `https://`) is to enter the URL it redirects to.
+- ***TLS certificates are now checked*** - Before, the module (like REDCap core) accepted any certificate: expired,
+  self-signed, or for another host, so anyone on the network path could receive the client secret and Bearer tokens
+  and answer lookups with codes of their choosing. Now each ontology's FHIR server and token endpoint must have a
+  certificate that verifies, on curl and on the `file_get_contents` fallback, unless that ontology's `Skip TLS
+  certificate checks for this ontology's FHIR server and token endpoint` setting is ticked. **Upgrade note:** an
+  ontology whose server has a self-signed or internal certificate stops returning results until you act. Saving the
+  module settings says when a certificate couldn't be verified; at lookup time the PHP error log does. The better
+  fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle
+  (`curl.cainfo` and `openssl.cafile` in `php.ini`); tick the setting only if neither is possible.
+- ***Refused requests are failures*** - Any HTTP status of 400 or above now fails the request (before, only 404, 407
+  and 5xx did, so a 401 passed the settings check and a refused lookup was read as an empty result, showing the
+  ontology's "No Results Found" entry). The settings check names the status.
+- ***No lookup without the token it needs*** - With `OAuth2 Client Credentials`, a lookup used to be sent without a token
+  when none could be obtained. Now it isn't sent.
+- ***A request that runs out of time isn't sent again*** - When curl gave up at the timeout, the module sent the same
+  request again through the `file_get_contents` fallback, doubling the wait. Now the fallback is only used when curl is
+  unavailable or can't connect. A redirect chain that stops part-way is reported as unfinished.
+- ***A token endpoint that answers 303 gets a GET*** - With redirects followed, a POST keeps its method and body across a
+  301 or 302 (and a 307 or 308), and becomes a GET after a 303, as HTTP defines.
+- ***Settings errors show URLs and names as they are*** - REDCap shows the settings check's errors as plain text, so a
+  `&` no longer reads `&amp;`.
 - ***More robust error handling*** - Responses that are not valid JSON, and expansions missing `code`, `display`, or
   `system`, are now handled explicitly instead of producing PHP warnings or storing a malformed code.
 
 **Deploying:** when upgrading, place the new version in its own version-numbered directory alongside the existing
-one rather than overwriting it, and re-enter any OAuth2 Client Secret / Basic Auth User Password values after
-switching to it (see credential masking above).
+one rather than overwriting it.
 
 ## Release History
 - ***0.1*** - Initial Release (Apr 26, 2022)
@@ -162,6 +181,11 @@ For each ontology the following settings are available.
     on the URLs configured here. Prefer entering the URL the server redirects to; tick this only if that isn't
     possible. It applies to this ontology only. Redirects are never followed when PHP's curl extension is unavailable,
     since that fallback would send the credentials on to wherever the redirect points.
+  * ***Skip TLS certificate checks for this ontology's FHIR server and token endpoint*** - Off by default: the module
+    checks the TLS certificate of this ontology's FHIR server and token endpoint, and a request to a server whose
+    certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate
+    authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this
+    only if neither is possible. It applies to this ontology only.
   * ***ValueSet Type*** - What form the valueset field takes, this can either be `ValueSet URL` in which case the 
     ValueSet setting is the url of the valueset to use. Alternatively the type can be `ValueSet Resource (JSON)` in 
     which case the ValueSet setting should be a JSON representation of the ValueSet Resource. Using a ValueSet resource
