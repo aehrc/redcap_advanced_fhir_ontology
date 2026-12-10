@@ -91,7 +91,9 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
 - ***A token the server stops accepting is replaced*** - The OAuth2 access token is kept for the session until shortly
   before it expires. If an ontology's server refuses it before then (HTTP 401: the token was revoked, or the server
   rotated its signing key or restarted), the module now drops it, fetches a new one and sends the search once more,
-  instead of failing every search until the token expires. A 403, or a 401 to a token just fetched, isn't retried.
+  instead of failing every search until the token expires. Only a token the server has accepted before is replaced:
+  one it has never accepted (wrong client, audience or scope) isn't fetched again on every search, and a 403 isn't
+  retried either.
 - ***A token endpoint that hangs opens the circuit breaker*** - A token request that runs out of time now counts as a
   failure for that ontology's circuit breaker, as a server that doesn't answer does, and while the breaker is open no
   token request is sent; a token refused at once still doesn't count. The `file_get_contents` fallback now keeps the

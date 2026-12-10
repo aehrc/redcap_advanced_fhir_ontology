@@ -209,7 +209,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 if ($authType === 'cc' && trim((string) ($authEndpoints[$key] ?? '')) === '') {
                     $tokenErrors .= "Ontology Id " . $this->forDialog($id) . " - The OAuth2 token endpoint is empty: enter the URL client credentials are exchanged at for a token\n";
                 } elseif ($authType === 'cc') {
-                    $authEndpoint = $authEndpoints[$key];
+                    $authEndpoint = trim((string) $authEndpoints[$key]);
                     $clientId = $clientIds[$key];
                     $clientSecret = $clientSecrets[$key];
 
@@ -1294,12 +1294,13 @@ EOD;
 
     /**
      * Sends $category's lookup with its client-credentials token (if it uses one), and counts the
-     * outcome for its circuit breaker (a success, or a failure that took close to the timeout).
-     * A token request that fails slowly counts too: a hanging token endpoint holds up every
-     * lookup as a hanging server does. When the server answers 401 to a token from the session
-     * cache - revoked, or signed with a key it has rotated out - the cached token is dropped and
-     * the request sent once more with a new one. A token fetched for this lookup isn't retried,
-     * nor is a 403.
+     * outcome for its circuit breaker (a success, or a failure after close to the timeout - the
+     * whole lookup's time, a retry and its token requests included). A token request that fails
+     * slowly counts too: a hanging token endpoint holds up every lookup as a hanging server does.
+     * When the server answers 401 to a token from the session cache that it has accepted before -
+     * revoked, or signed with a key it has rotated out - the token is dropped and the request sent
+     * once more with a new one. A token it has never accepted isn't retried (a server that
+     * refuses every token would otherwise cost a token request on every lookup), nor is a 403.
      *
      * @param array<string, mixed> $thisCategory
      * @param list<string> $headers the request's headers, without the token
@@ -1309,13 +1310,16 @@ EOD;
      */
     private function sendWithAuth(string $category, array $thisCategory, array $headers, callable $send, bool $followRedirects, bool $skipTls)
     {
+        $startedAt = microtime(true);
         $cc = 'cc' === ($thisCategory['authentication-type'] ?? null);
-        $fetchToken = function () use ($category, $thisCategory, $followRedirects, $skipTls) {
-            $startedAt = microtime(true);
-            $token = $this->getClientCredentialsToken($category, $thisCategory['cc-token-endpoint'], $thisCategory['cc-client-id'],
-                $thisCategory['cc-client-secret'], $followRedirects, $skipTls);
+        $endpoint = trim((string) ($thisCategory['cc-token-endpoint'] ?? ''));
+        $clientId = $thisCategory['cc-client-id'] ?? '';
+        $clientSecret = $thisCategory['cc-client-secret'] ?? '';
+        $fetchToken = function () use ($category, $endpoint, $clientId, $clientSecret, $followRedirects, $skipTls) {
+            $fetchStartedAt = microtime(true);
+            $token = $this->getClientCredentialsToken($category, $endpoint, $clientId, $clientSecret, $followRedirects, $skipTls);
             if ($token === false) {
-                $this->recordFhirFailureIfSlow($category, microtime(true) - $startedAt);
+                $this->recordFhirFailureIfSlow($category, microtime(true) - $fetchStartedAt);
             }
             return $token;
         };
@@ -1323,18 +1327,22 @@ EOD;
         if ($token === false) {
             return null;
         }
-        $startedAt = microtime(true);
+        [, , $acceptedKey] = self::tokenCacheKeys($endpoint, $clientId, $clientSecret);
         $result = $send($token !== null ? array_merge($headers, ['Authorization: Bearer ' . $token]) : $headers);
-        if ($result === false && $cc && $this->lastHttpStatus === 401 && $this->lastTokenFromCache) {
+        if ($result === false && $token !== null && $this->lastHttpStatus === 401 && $this->lastTokenFromCache
+            && ($_SESSION[$acceptedKey] ?? null) === $token) {
             error_log('AdvancedFhirOntologyExternalModule: the server for ontology ' . json_encode($category, JSON_INVALID_UTF8_SUBSTITUTE)
                 . ' refused the cached access token - fetching a new one');
-            $this->forgetClientCredentialsToken($thisCategory['cc-token-endpoint'], $thisCategory['cc-client-id'], $thisCategory['cc-client-secret']);
+            $this->forgetClientCredentialsToken($endpoint, $clientId, $clientSecret, (string) $token);
             $token = $fetchToken();
             if ($token === false) {
                 return null;
             }
-            $startedAt = microtime(true);
             $result = $send(array_merge($headers, ['Authorization: Bearer ' . $token]));
+        }
+        if ($token !== null && ($result !== false || $this->lastHttpStatus !== 401)) {
+            // (the server took this token: a later 401 to it means it was revoked)
+            $_SESSION[$acceptedKey] = $token;
         }
         if ($result === false) {
             $this->recordFhirFailureIfSlow($category, microtime(true) - $startedAt);
@@ -1348,20 +1356,28 @@ EOD;
      * The session keys a client-credentials token is cached under. Keyed by the endpoint, client
      * ID, AND client secret (see getClientCredentialsToken()).
      *
-     * @return array{0: string, 1: string} the token's key and its expiry's key
+     * @return array{0: string, 1: string, 2: string} the token's key, its expiry's, and the key of
+     *     the token the server last accepted
      */
     private static function tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret): array
     {
         $cacheKeySuffix = hash('sha256', $tokenEndpoint . "\0" . $clientId . "\0" . $clientSecret);
-        return ['ADVFHIR_' . $cacheKeySuffix . '_TOKEN', 'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_EXPIRES'];
+        return ['ADVFHIR_' . $cacheKeySuffix . '_TOKEN', 'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_EXPIRES',
+            'ADVFHIR_' . $cacheKeySuffix . '_TOKEN_ACCEPTED'];
     }
 
-    /** Drops a cached client-credentials token, so the next lookup fetches a new one. */
-    private function forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret): void
+    /**
+     * Drops a cached client-credentials token, so the next lookup fetches a new one - only if it
+     * is still $refused (another request in the session may have stored a new one since), or
+     * whatever is cached if $refused is null.
+     */
+    private function forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret, ?string $refused): void
     {
-        [$tokenKey, $expireKey] = self::tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret);
-        unset($_SESSION[$expireKey]);
-        unset($_SESSION[$tokenKey]);
+        [$tokenKey, $expireKey, $acceptedKey] = self::tokenCacheKeys($tokenEndpoint, $clientId, $clientSecret);
+        if ($refused !== null && ($_SESSION[$tokenKey] ?? null) !== $refused) {
+            return;
+        }
+        unset($_SESSION[$expireKey], $_SESSION[$tokenKey], $_SESSION[$acceptedKey]);
     }
 
     public function getClientCredentialsToken($category, $tokenEndpoint, $clientId, $clientSecret, $followRedirects = false, $skipTls = false)
@@ -1450,8 +1466,7 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            unset($_SESSION[$expireKey]);
-            unset($_SESSION[$tokenKey]);
+            $this->forgetClientCredentialsToken($tokenEndpoint, $clientId, $clientSecret, null);
             return false;
         }
         return $_SESSION[$tokenKey];
