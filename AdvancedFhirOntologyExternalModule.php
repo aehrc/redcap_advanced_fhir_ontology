@@ -43,6 +43,9 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
     /** Whether $lastRefusedRedirect was refused by the file_get_contents fallback, which never follows. */
     private bool $lastRefusalByFallback = false;
 
+    /** Whether the latest request, following redirects, ended on one curl couldn't follow to the end. */
+    private bool $lastRedirectIncomplete = false;
+
     public function __construct()
     {
         parent::__construct();
@@ -94,10 +97,10 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 || strpos($id, "'") !== false
                 || strpos($id, '"') !== false
             ) {
-                $errors .= "Ontology ID has illegal characters - " . $id . "\n";
+                $errors .= "Ontology ID has illegal characters - " . $this->forDialog($id) . "\n";
             }
             if (array_key_exists($id, $ontologyIds)){
-                $errors .= "Ontology ID has duplicates - " . $id . "\n";
+                $errors .= "Ontology ID has duplicates - " . $this->forDialog($id) . "\n";
             }
             else {
                 $ontologyIds[$id] = true;
@@ -106,10 +109,10 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             // check name is valid and not duplicated.
             $name = $ontologyNameValues[$key];
             if ($name != strip_tags($name)) {
-                $errors .= "Ontology Id " . $id . " - Ontology Name has illegal characters - " . $name . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology Name has illegal characters - " . $this->forDialog($name) . "\n";
             }
             if (array_key_exists($name, $ontologyNames)){
-                $errors .= "Ontology Id " . $id . " - Ontology name is a duplicate - " . $name . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Ontology name is a duplicate - " . $name . "\n";
             }
             else {
                 $ontologyNames[$name] = true;
@@ -118,19 +121,19 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             // check code template is valid and contains ${CODE}
             $codeTemplate = $codeTemplates[$key];
             if ($codeTemplate != strip_tags($codeTemplate)) {
-                $errors .= "Ontology Id " . $id . " - Code template has illegal characters - " . $codeTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Code template has illegal characters - " . $this->forDialog($codeTemplate) . "\n";
             }
             if (strpos($codeTemplate, '${CODE}') === false){
-                $errors .= "Ontology Id " . $id . ' - Code template should contain "${CODE}" : ' . $codeTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . ' - Code template should contain "${CODE}" : ' . $this->forDialog($codeTemplate) . "\n";
             }
 
             // check display template is valid and contains ${CODE} or ${DISPLAY}
             $displayTemplate = $displayTemplates[$key];
             if ($displayTemplate != strip_tags($displayTemplate)) {
-                $errors .= "Ontology Id " . $id . " - Display template has illegal characters - " . $displayTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - Display template has illegal characters - " . $this->forDialog($displayTemplate) . "\n";
             }
             if (strpos($displayTemplate, '${CODE}') === false && strpos($displayTemplate, '${DISPLAY}') === false){
-                $errors .= "Ontology Id " . $id . ' - Display template should contain either "${CODE}" or "${DISPLAY}" : ' . $displayTemplate . "\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . ' - Display template should contain either "${CODE}" or "${DISPLAY}" : ' . $this->forDialog($displayTemplate) . "\n";
             }
 
             // test return no result settings
@@ -140,25 +143,25 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 $label = trim($rnrLabels[$key]);
                 $code = trim($rnrCodes[$key]);
                 if ($label === '') {
-                    $errors .= "Ontology Id " . $id . " - No Result Label is required\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Result Label is required\n";
                 } else if ($label != strip_tags($label)) {
-                    $errors .= "Ontology Id " . $id . " - No Results Label has illegal characters - " . $label . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Results Label has illegal characters - " . $this->forDialog($label) . "\n";
                 }
 
                 if ($code === '') {
-                    $errors .= "Ontology Id " . $id . " - No Result Code is required\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Result Code is required\n";
                 } else if ($code != strip_tags($code)
                     || strpos($code, "'") !== false
                     || strpos($code, '"') !== false
                 ) {
-                    $errors .= "Ontology Id " . $id . " - No Results Code has illegal characters - " . $code . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - No Results Code has illegal characters - " . $this->forDialog($code) . "\n";
                 }
             }
 
             // test fhir urls settings
             $fhirUrl = $fhirUrls[$key];
             if (!$fhirUrl){
-                $errors .= "Ontology Id " . $id . " - FHIR API URL is required.\n";
+                $errors .= "Ontology Id " . $this->forDialog($id) . " - FHIR API URL is required.\n";
             }
             else {
                 $strlen = strlen($fhirUrl);
@@ -177,7 +180,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 $followRedirects = FhirRequestPolicy::isTicked($followRedirectFlags[$key] ?? null);
                 $metadata = $this->httpGet($fhirUrl . '/metadata', $headers, $fhirUrl, $followRedirects);
                 if ($metadata === FALSE) {
-                    $errors .= "Ontology Id " . $ontologyIdValues[$key] . " - Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->refusedRedirectAdvice('/metadata') . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($ontologyIdValues[$key]) . " - Failed to get metadata for fhir server at '" . $this->forDialog($fhirUrl) . "'" . $this->refusedRedirectAdvice('/metadata') . "\n";
                 }
 
                 if ($authType === 'cc') {
@@ -194,22 +197,23 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                     try {
                         $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers, $authEndpoint, $followRedirects);
                         if ($response === false) {
-                            $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - "
-                                . ($this->lastRefusedRedirect !== null ? ltrim($this->refusedRedirectAdvice(), ' -') : 'request failed or was refused') . "\n";
+                            $redirectAdvice = $this->refusedRedirectAdvice();
+                            $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - "
+                                . ($redirectAdvice !== '' ? ltrim($redirectAdvice, ' -') : 'request failed or was refused') . "\n";
                         } else {
                             // a false or unparseable response decodes to null, and array_key_exists(null)
                             // is a fatal TypeError on PHP 8
                             $responseJson = is_string($response) ? json_decode($response, true) : null;
                             if (!is_array($responseJson)) {
-                                $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no parseable response\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no parseable response\n";
                             } else if (!array_key_exists('access_token', $responseJson)) {
-                                $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                             } else if (FhirRequestPolicy::bearerToken($responseJson['access_token']) === null) {
-                                $errors .= "Ontology Id " . $id . " - The Authentication Token from '" . $this->forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                                $errors .= "Ontology Id " . $this->forDialog($id) . " - The Authentication Token from '" . $this->forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
                             }
                         }
                     } catch (\Exception $e) {
-                        $errors .= "Ontology Id " . $id . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' got exception: " . $this->forDialog($e->getMessage()) . "\n";
+                        $errors .= "Ontology Id " . $this->forDialog($id) . " - Failed to get Authentication Token for fhir server at '" . $this->forDialog($authEndpoint) . "' got exception: " . $this->forDialog($e->getMessage()) . "\n";
                     }
                 }
             }
@@ -220,21 +224,21 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
             if ($valueSetType === 'url'){
                 // valueset should not be blank.
                 if (!$valueSetValue){
-                    $errors .= "Ontology Id " . $id . " - Valueset is required.";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Valueset is required.";
                 }
             } else if ($valueSetType === 'resource'){
                 // valueset should be valid json
                 $resource = json_decode($valueSetValue);
                 if (is_null($resource)) {
-                    $errors .= "Ontology Id " . $id . " - Invalid JSon : " . json_last_error_msg() . "\n";
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Invalid JSon : " . json_last_error_msg() . "\n";
                 }
             }
 
             // test priority max fetch
             $priorityMaxFetch = trim($priorityMaxFetches[$key]);
             if ($priorityMaxFetch){
-                if (!!ctype_digit($priorityMaxFetch)){
-                    $errors .= "Ontology Id " . $id . " - Priority Max Fetch should be an integer - " . $priorityMaxFetch . "\n";
+                if (!ctype_digit($priorityMaxFetch)){
+                    $errors .= "Ontology Id " . $this->forDialog($id) . " - Priority Max Fetch should be an integer - " . $this->forDialog($priorityMaxFetch) . "\n";
                 }
             }
         }
@@ -250,10 +254,14 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
      */
     private function refusedRedirectAdvice(string $probeSuffix = ''): string
     {
+        if ($this->lastRedirectIncomplete) {
+            return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
+                . " or https, or to a server that did not answer). Enter the URL they end at";
+        }
         if ($this->lastRefusedRedirect === null) {
             return '';
         }
-        $target = $this->lastRefusedRedirect;
+        $target = FhirRequestPolicy::withoutQuery($this->lastRefusedRedirect);
         $suffixAt = strlen($target) - strlen($probeSuffix);
         if ($probeSuffix !== '' && $suffixAt > 0 && substr($target, $suffixAt) === $probeSuffix) {
             $target = substr($target, 0, $suffixAt);
@@ -264,7 +272,7 @@ class AdvancedFhirOntologyExternalModule extends AbstractExternalModule implemen
                 . " complete the request. Enter the URL it redirects to";
         }
         return $advice . ", and redirects are not followed. Enter the URL it redirects to (the better fix), or tick"
-            . " this ontology's \"Follow HTTP redirects from this ontology's FHIR server\"";
+            . " this ontology's \"Follow HTTP redirects from this ontology's FHIR server and token endpoint\"";
     }
 
     /** Text from a setting or a remote server, escaped for the settings dialog, which shows errors as HTML. */
@@ -749,6 +757,7 @@ EOD;
     {
         $this->lastRefusedRedirect = null;
         $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
         $followRedirects = (bool) $followRedirects;
         if (!FhirRequestPolicy::isWithinBase($fullUrl, $base)) {
             error_log('AdvancedFhirOntologyExternalModule: httpGet refused URL outside configured base - url='
@@ -844,9 +853,17 @@ EOD;
     private function curlResult($fullUrl, $response, $info, $followRedirects)
     {
         $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
-        if (!$followRedirects && FhirRequestPolicy::isRedirectStatus($status)) {
-            $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
-                'configure the URL it points to, or tick the ontology\'s "Follow HTTP redirects" setting');
+        if (FhirRequestPolicy::isRedirectStatus($status)) {
+            if (!$followRedirects) {
+                $this->refuseRedirect($fullUrl, $info['redirect_url'] ?? null,
+                    'configure the URL it points to, or tick the ontology\'s "Follow HTTP redirects" setting');
+                return false;
+            }
+            // (still a redirect after following: more than 10, to a scheme other than http/https, or
+            // somewhere curl couldn't reach)
+            $this->lastRedirectIncomplete = true;
+            error_log('AdvancedFhirOntologyExternalModule: could not follow the redirects from ' . $this->urlForLogging($fullUrl)
+                . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
         if ($status == 404 || $status == 407 || $status >= 500) {
@@ -872,7 +889,8 @@ EOD;
     private function refuseRedirect(string $fromUrl, $target, string $why, bool $byFallback = false): void
     {
         $this->lastRefusalByFallback = $byFallback;
-        $this->lastRefusedRedirect = (is_string($target) && $target !== '') ? $this->urlForLogging($target) : '';
+        $target = is_string($target) ? FhirRequestPolicy::resolveLocation($target, $fromUrl) : null;
+        $this->lastRefusedRedirect = ($target !== null && $target !== '') ? $this->urlForLogging($target) : '';
         error_log('AdvancedFhirOntologyExternalModule: not following a redirect from ' . $this->urlForLogging($fromUrl)
             . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
@@ -935,6 +953,7 @@ EOD;
     {
         $this->lastRefusedRedirect = null;
         $this->lastRefusalByFallback = false;
+        $this->lastRedirectIncomplete = false;
         $followRedirects = (bool) $followRedirects;
         if (!FhirRequestPolicy::isWithinBase($fullUrl, $base)) {
             error_log('AdvancedFhirOntologyExternalModule: httpPost refused URL outside configured base - url='

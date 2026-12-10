@@ -900,4 +900,73 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         $this->assertStringContainsString("curl extension is unavailable or can't complete the request", $errors);
         $this->assertStringNotContainsString('tick', $errors);
     }
+
+    public function testTheSettingsCheckSuggestsTheTargetWithoutItsQueryString(): void
+    {
+        FakeHttpTransport::$response = '';
+        FakeHttpTransport::$httpCode = 302;
+        FakeHttpTransport::$redirectUrl = 'https://ts.example.test/fhir/metadata?_format=json';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'https://ts.example.test/fhir',", $errors);
+    }
+
+    public function testARelativeLocationIsReportedAsAFullUrl(): void
+    {
+        $module = new class extends AdvancedFhirOntologyExternalModule {
+            #[\Override]
+            public function httpGet($fullUrl, $headers, $base, $followRedirects = false)
+            {
+                $refuse = new \ReflectionMethod(AdvancedFhirOntologyExternalModule::class, 'refuseRedirect');
+                $refuse->invoke($this, $fullUrl, '/r4/metadata', 'test', true);
+                return false;
+            }
+        };
+
+        $errors = (string) $module->validateSettings($this->settingsForCheck());
+
+        $this->assertStringContainsString("redirected the request to 'http://ts.example.test/r4'", $errors);
+    }
+
+    public function testARedirectChainCurlCannotFinishIsReportedWhenFollowing(): void
+    {
+        // (following, but curl ends on a redirect: too many, a non-http(s) Location, or an unreachable target)
+        FakeHttpTransport::$response = false;
+        FakeHttpTransport::$httpCode = 302;
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck(['follow-redirects' => true]));
+
+        $this->assertStringContainsString("redirects could not be followed to the end", $errors);
+        $this->assertStringNotContainsString('tick', $errors);
+    }
+
+    public function testTheSettingsCheckEscapesTheValuesItReportsAsIllegal(): void
+    {
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $errors = (string) $this->module->validateSettings($this->settingsForCheck([
+            'ontology-id' => 'x<b>', 'ontology-name' => '<img src=x onerror=alert(1)>',
+            'code-template' => '<i>${CODE}', 'display-template' => '<u>', 'priority-max-fetch' => '<s>',
+        ]));
+
+        $this->assertStringContainsString('has illegal characters', $errors);
+        $this->assertStringContainsString('Priority Max Fetch should be an integer - &lt;s&gt;', $errors);
+        foreach (['<b>', '<img', '<i>', '<u>', '<s>'] as $markup) {
+            $this->assertStringNotContainsString($markup, $errors);
+        }
+    }
+
+    public function testPriorityMaxFetchAcceptsAnIntegerAndReportsAnythingElse(): void
+    {
+        // (the check was inverted from the first commit: a number couldn't be saved, and anything else could)
+        FakeHttpTransport::$response = '{"resourceType":"CapabilityStatement"}';
+
+        $this->assertStringNotContainsString('Priority Max Fetch',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => '5'])));
+        $this->assertStringContainsString('Priority Max Fetch should be an integer',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => 'abc'])));
+        $this->assertStringNotContainsString('Priority Max Fetch',
+            (string) $this->module->validateSettings($this->settingsForCheck(['priority-max-fetch' => ''])), 'blank is allowed');
+    }
 }

@@ -182,13 +182,13 @@
         {
           "key": "follow-redirects",
           "tt_name": "follow_redirects",
-          "name": "Follow HTTP redirects from this ontology's FHIR server",
+          "name": "Follow HTTP redirects from this ontology's FHIR server and token endpoint",
           "type": "checkbox"
         },
         {
           "key": "follow-redirects-info",
           "tt_name": "follow_redirects_info",
-          "name": "Off by default: if this ontology's FHIR server or token endpoint answers with a redirect, the request fails and the PHP error log says where it pointed. This keeps every request on the URLs configured here. If the server redirects (for example from http to https), the better fix is to enter the URL it redirects to. Tick this only if that isn't possible; it applies to this ontology only. Even when ticked, redirects are not followed if PHP's curl extension is unavailable, since the fallback would send the credentials on to wherever the redirect points.",
+          "name": "Off by default: if this ontology's FHIR server or token endpoint answers with a redirect, the request fails; saving these settings names where it pointed (at lookup time, the PHP error log does). This keeps every request on the URLs configured here. If the server redirects (for example from http to https), the better fix is to enter the URL it redirects to. Tick this only if that isn't possible; it applies to this ontology only. Even when ticked, redirects are not followed if PHP's curl extension is unavailable, since the fallback would send the credentials on to wherever the redirect points.",
           "type": "descriptive"
         },
         {
