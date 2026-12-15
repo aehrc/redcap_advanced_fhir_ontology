@@ -968,7 +968,7 @@ EOD;
         ];
         $started = microtime(true);
         [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $context);
-        if ($content === false && !$skipTls && FhirRequestPolicy::isCertificateWarning($warnings)) {
+        if ($content === false && !$skipTls && (FhirRequestPolicy::isCertificateWarning($warnings) || FhirRequestPolicy::isCaFileWarning($warnings))) {
             // (as curl's: once more with REDCap's CA bundle - see withRedcapCaBundleRetry(); the
             // fallback never follows a redirect, so the failure was on the first connection)
             $bundle = $this->redcapCaBundle();
@@ -997,7 +997,12 @@ EOD;
             return [false, $responseHeaders];
         }
         if ($content === false) {
-            if (FhirRequestPolicy::isCertificateWarning($warnings)) {
+            if (FhirRequestPolicy::isCaFileWarning($warnings)) {
+                // (this server's setup, not the remote certificate - as curl's errno 77)
+                $this->lastCaBundleFailure = true;
+                error_log('AdvancedFhirOntologyExternalModule: PHP\'s CA bundle could not be loaded for ' . $this->requestForLogging($fullUrl)
+                    . ' - check curl.cainfo / openssl.cafile in php.ini' . $this->redcapBundleAdvice());
+            } elseif (FhirRequestPolicy::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('AdvancedFhirOntologyExternalModule: the TLS certificate of ' . $this->requestForLogging($fullUrl)
                     . ' could not be verified - see the ontology\'s "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
@@ -1169,9 +1174,9 @@ EOD;
         if ($this->usesProxy($fullUrl)) {
             curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
-        } elseif ($this->proxyHostname() === '') {
-            // (no proxy in REDCap: an empty one, as core's http_get() always set, so libcurl doesn't
-            // take one from the http_proxy/https_proxy environment variables instead)
+        } else {
+            // (REDCap's rule says direct: an empty proxy, so libcurl doesn't take one from the
+            // http_proxy/https_proxy environment variables instead)
             curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
@@ -1326,9 +1331,9 @@ EOD;
         if ($this->usesProxy($fullUrl)) {
             curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
-        } elseif ($this->proxyHostname() === '') {
-            // (no proxy in REDCap: an empty one, as core's http_get() always set, so libcurl doesn't
-            // take one from the http_proxy/https_proxy environment variables instead)
+        } else {
+            // (REDCap's rule says direct: an empty proxy, so libcurl doesn't take one from the
+            // http_proxy/https_proxy environment variables instead)
             curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
