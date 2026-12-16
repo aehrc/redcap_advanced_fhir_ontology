@@ -14,7 +14,7 @@ automatically generated commit-by-commit record, see [CHANGELOG.md](./CHANGELOG.
 ## Requirements
 
 - PHP 8.0.0 or later
-- REDCap 8.8.1 or later, on External Module framework version 16 or later
+- REDCap 15.0.9 or later (the first LTS with External Module framework version 16; on the standard track, 14.6.4)
 
 As part of release 8.8.1 of REDCap an extension point was added to allow external modules to become an 
 *'Ontology Provider'*. These act like the existing BioPortal ontology mechanism, but allow alternative sources.
@@ -74,6 +74,18 @@ defined in the system settings, with no 'helper' mechanisms to search for a valu
   module settings says when a certificate couldn't be verified; at lookup time the PHP error log does. The better
   fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle
   (`curl.cainfo` and `openssl.cafile` in `php.ini`); tick the setting only if neither is possible.
+- ***Which CA certificates are trusted*** - A certificate is checked against the web server's own CA store first
+  (PHP's `curl.cainfo` / `openssl.cafile`, or the operating system's). If that store can't verify it, or can't be
+  loaded, and REDCap's Control Center "CA certificates" setting says to use the bundle of CA certificates included in
+  REDCap (the default), the request is sent once more checking against REDCap's bundle, the one REDCap's own FHIR/EHR
+  features use. So an internal certificate authority keeps working when it is in the web server's store, and a server
+  whose own store is missing or out of date can still check public certificates. The second try is made only when the
+  first failed before the request was sent (not after a redirect), and only within the module's timeout. The PHP
+  error log notes, once a session for each server, when only REDCap's bundle could verify a certificate.
+- ***Requests through REDCap's proxy*** - Requests go through the proxy set in REDCap's Control Center as REDCap's own
+  do. On REDCap 17.6 and later that includes "Use the configured proxy for same-host requests?": when it is Yes, a
+  FHIR server on the REDCap server's own host is reached through the proxy too. On earlier versions, as before, a
+  request goes through the proxy unless its host is the REDCap server's own.
 - ***Refused requests are failures*** - Any HTTP status of 400 or above now fails the request (before, only 404, 407
   and 5xx did, so a 401 passed the settings check and a refused lookup was read as an empty result, showing the
   ontology's "No Results Found" entry). The settings check names the status.
@@ -197,7 +209,9 @@ For each ontology the following settings are available.
     checks the TLS certificate of this ontology's FHIR server and token endpoint, and a request to a server whose
     certificate can't be verified fails (the settings check says so). Prefer a certificate from a public certificate
     authority, or adding your certificate authority to PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this
-    only if neither is possible. It applies to this ontology only.
+    only if neither is possible. It applies to this ontology only. (When the web server's CA store can't verify a
+    certificate, REDCap's own CA bundle is tried as well if the Control Center "CA certificates" setting says to use
+    it: see "Which CA certificates are trusted" above.)
   * ***ValueSet Type*** - What form the valueset field takes, this can either be `ValueSet URL` in which case the 
     ValueSet setting is the url of the valueset to use. Alternatively the type can be `ValueSet Resource (JSON)` in 
     which case the ValueSet setting should be a JSON representation of the ValueSet Resource. Using a ValueSet resource
