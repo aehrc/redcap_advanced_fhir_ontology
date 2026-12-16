@@ -11,8 +11,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
     protected function setUp(): void
     {
         // OntologyManager is a process-wide singleton in the real framework too;
-        // reset before constructing so each test's module doesn't pile onto every
-        // prior test's registration for the lifetime of the PHPUnit run.
+        // reset so each test starts with no provider registered.
         \OntologyManager::resetForTests();
         $this->module = new AdvancedFhirOntologyExternalModule();
         FakeHttpTransport::reset();
@@ -43,6 +42,24 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
             'priority-max-fetch' => '',
             'banned-codes' => '',
         ], $overrides);
+    }
+
+    // --- registration with OntologyManager ---
+
+    public function testCreatingTheModuleRegistersNothing(): void
+    {
+        $this->assertSame([], \OntologyManager::getOntologyManager()->providers);
+    }
+
+    public function testEveryPageHookRegistersTheProviderOnce(): void
+    {
+        $this->module->redcap_every_page_before_render(1);
+        $this->module->redcap_every_page_before_render(1);
+
+        $this->assertSame(
+            [$this->module->getServicePrefix() => $this->module],
+            \OntologyManager::getOntologyManager()->providers
+        );
     }
 
     // --- getFhirTimeout() ---
@@ -799,7 +816,7 @@ final class AdvancedFhirOntologyExternalModuleTest extends TestCase
         foreach ($followCalls as $call) {
             $this->assertTrue($call['follow_location'], $call['method']);
             $this->assertSame(10, $call['max_redirs'], $call['method']);
-            $this->assertSame(defined('CURLOPT_REDIR_PROTOCOLS_STR') ? 'http,https' : (CURLPROTO_HTTP | CURLPROTO_HTTPS),
+            $this->assertSame(CURLPROTO_HTTP | CURLPROTO_HTTPS,
                 $call['redir_protocols'], $call['method'] . ': http and https only');
         }
         $this->assertSame(CURL_REDIR_POST_301 | CURL_REDIR_POST_302, $followCalls[0]['post_redir'],
